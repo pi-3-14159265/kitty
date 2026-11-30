@@ -102,6 +102,7 @@ After installation, keep `import kitty` in source files. Use the standalone
 kitty build script.py
 kitty build cat.py mouse.py -o game.sb3
 kitty build folder/
+kitty build folder/ --lean --recursion --pause -o game.sb3
 kitty compile game.py
 kitty comp game.py
 kitty run game.sb3
@@ -160,6 +161,13 @@ One source file produces an adjacent `.sb3` file. Multiple source files
 produce `project.sb3` by default. Use `-o` to select an output name. A
 directory compiles eligible `.py` files directly inside that directory.
 
+`--lean` compiles custom blocks that never wait and never call themselves
+as one Scratch procedure, and it shortens block, variable, list, and
+broadcast ids. `--recursion` and `--pause` go with `--lean`: blocks that
+call themselves, and blocks that wait, keep the usual two-procedure form.
+A build with no `--lean` is unchanged. See
+[Lean builds](https://github.com/pi-3-14159265/kitty/wiki/lean).
+
 ## Documentation
 
 - [Getting started](https://github.com/pi-3-14159265/kitty/wiki/getting-started)
@@ -170,6 +178,7 @@ directory compiles eligible `.py` files directly inside that directory.
 - [API reference](https://github.com/pi-3-14159265/kitty/wiki/reference)
 - [Play a project: kitty run](https://github.com/pi-3-14159265/kitty/wiki/run)
 - [Turn a Scratch project into Python](https://github.com/pi-3-14159265/kitty/wiki/decompile)
+- [Lean builds](https://github.com/pi-3-14159265/kitty/wiki/lean)
 - [Limitations](https://github.com/pi-3-14159265/kitty/wiki/limitations)
 
 ## License

@@ -143,5 +143,6 @@ Scratch comments become Python comments.
 - `bag[i - 1]` with `i` at 0 or below counts from the end of the list in Kitty. Scratch gives nothing for item 0.
 - Monitors that showed come back at the top-left of the stage.
 - A custom block's inputs move to the end of its label: `jump (5) high` becomes `jump high (5)`.
-- Kitty adds its own blocks, variables, and lists to run custom blocks, such as the block `jump run` and the list `jump height`, which holds each call's input. See [What you see in Scratch](functions.md#what-you-see-in-scratch).
+- A normal Kitty build adds its own blocks, variables, and lists to run custom blocks, such as the block `jump run` and the list `jump height`, which holds each call's input. See [What you see in Scratch](functions.md#what-you-see-in-scratch).
+- A `--lean` build leaves those out for blocks that never wait and never call themselves. You see one `jump` procedure and a variable `jump height`. Blocks that kept a ticket still have `jump run`. Ids are short strings such as `aB`. Building the decompiled folder again follows the flags you pass this time: no `--lean` puts the tickets back. See [Lean builds](lean.md).
 - Decompiling a project that Kitty built gives back those inner blocks too, not your original Python. Keep your `.py` files.

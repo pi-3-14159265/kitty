@@ -10,10 +10,11 @@ then compiles a Scratch 3 `.sb3` project.
 3. [Scripts and functions](scripts.md)
 4. [Values and math](values-and-math.md)
 5. [Scratch API migration reference](scratch-and-python.md)
-6. [Limitations and troubleshooting](limitations.md)
-7. [Play a project: kitty run](run.md)
-8. [Turn a Scratch project into Python](decompile.md)
-9. [Testing and publishing a release](releasing.md)
+6. [Lean builds](lean.md)
+7. [Limitations and troubleshooting](limitations.md)
+8. [Play a project: kitty run](run.md)
+9. [Turn a Scratch project into Python](decompile.md)
+10. [Testing and publishing a release](releasing.md)
 
 ## Build bigger projects
 

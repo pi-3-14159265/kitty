@@ -21,4 +21,4 @@ def start():
 
 Reading a sprite variable needs no `global` when the function never sets that name. `nonlocal` sets a variable that belongs to the function wrapped around this one. See [A function inside a function](functions.md#a-function-inside-a-function).
 
-Number and text names are separate for each call. A list or dictionary name points at one list or dictionary. `same = a` points both names at that one list, so changing it through either name changes the one list. `a = [9]` points `a` at a new list. The walk-through, including functions and slices, is in [Two names, one list](lists.md#two-names-one-list).
+Number and text names are separate for each call. In the normal build, Scratch stores them as one row per call in a list. In a `--lean` build, a block that cannot overlap itself stores them as ordinary sprite variables. See [Lean builds](lean.md). A list or dictionary name points at one list or dictionary. `same = a` points both names at that one list, so changing it through either name changes the one list. `a = [9]` points `a` at a new list. The walk-through, including functions and slices, is in [Two names, one list](lists.md#two-names-one-list).

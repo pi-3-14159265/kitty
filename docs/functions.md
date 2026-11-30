@@ -98,7 +98,7 @@ kitty.say(right)
 
 ### Calling itself
 
-A function can call itself. Each call keeps its own inputs and its own number and text variables, so the inner call does not erase the outer one.
+A function can call itself. Each call keeps its own inputs and its own number and text variables, so the inner call does not erase the outer one. A `--lean` build allows this only when you also pass `--recursion`. That block keeps a private copy of its variables. See [Lean builds](lean.md).
 
 ```python
 @kitty.number
@@ -112,11 +112,15 @@ def factorial(n):
 
 ### What you see in Scratch
 
+This is the normal build, the one with no `--lean`.
+
 The block you call looks like the Python function: `greet (name) (loud)`. Kitty also builds a second block, `greet run`, and calls that one for you. You keep calling `greet`.
 
 Each call gets its own number and text variables. Scratch shows them as lists. `greet name` has one row per call. That is why two scripts can call `greet` at the same time and each one still has its own `name`.
 
 Each run of `items = []` or `scores = {}` builds a new list or dictionary for that call. A call to itself gets its own. `return items` hands that same list back, and the caller keeps it. Two names can also point at one list. See [Two names, one list](lists.md#two-names-one-list).
+
+`--lean` drops `greet run` and those lists for a block that never waits and never calls itself. `greet name` is then one sprite variable. Blocks that do wait or call themselves keep `greet run` when you pass `--pause` or `--recursion`. See [Lean builds](lean.md).
 
 ### Screen refresh
 
@@ -145,6 +149,8 @@ def stroll():
 ```
 
 `stroll()` shows every step, one step each time the screen draws. `@kitty.number(warp=False)` and `@kitty.boolean(warp=False)` work the same way. Each call keeps its own variables either way.
+
+Under `--lean`, a wait and `warp=False` both mean another script can run this block while it is still going. Pass `--pause` and those blocks keep a private copy of their variables. The same is true of a block that only calls one of them. See [Lean builds](lean.md#which-blocks-stay-framed).
 
 ### Defaults
 

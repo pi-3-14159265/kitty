@@ -4,7 +4,8 @@ Each entry is the function the editor completes. The argument list is the popup.
 
 Start with [Python syntax and the Scratch API](scratch-and-python.md) when
 migrating existing Scratch behavior. Use [Limitations and troubleshooting](limitations.md)
-before using an advanced feature.
+before using an advanced feature. `--lean`, `--recursion`, and `--pause` are
+build flags, documented in [Lean builds](lean.md).
 
 ## Reference sections
 
