@@ -87,7 +87,7 @@ kitty.say(a[1])
 
 `grow` points `items` at `a`'s list, then appends `4`. `a[0]` is `1` and `a[1]` is `4`.
 
-`return items` hands that same list back to the caller. The caller can keep it and change it. Each time the function runs `items = []`, that call builds its own new list.
+`return items` hands that same list back to the caller. The caller can keep it and change it. Each time the function runs `items = []`, that call builds its own new list. A `--lean` block stores that list on the sprite and clears it when the call starts, so the next call still starts empty. See [Lean builds](lean.md#one-procedure).
 
 ```python
 def make_list():

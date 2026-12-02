@@ -132,6 +132,17 @@ kitty build folder/
 - Multiple scripts: output is `project.sb3`.
 - `-o` or `--output`: choose a different `.sb3` name.
 - A directory: compile `.py` files directly inside it.
+- `--lean`: custom blocks that never wait and never call themselves become one Scratch procedure, and ids are short. See [Lean builds](lean.md).
+- `--recursion`: with `--lean`, blocks that call themselves keep a private copy of their variables.
+- `--pause`: with `--lean`, blocks that wait keep a private copy of their variables.
+
+A full game uses all three:
+
+```bash
+kitty build folder/ --lean --recursion --pause -o game.sb3
+```
+
+`--recursion` and `--pause` are errors without `--lean`. Without those two flags, `--lean` stops if any custom block waits or calls itself.
 
 The directory list does not search subfolders. It skips `comp.py`,
 `kitty.py`, and `decomp.py`.

@@ -101,6 +101,25 @@ Custom blocks run without screen refresh unless they are written with
 `warp=False`, as in `@kitty.block(warp=False)`.
 `kitty.wait(...)` creates pauses even inside a custom block.
 
+## Lean builds
+
+`--lean` compiles a custom block as one procedure when it never waits and
+never calls itself. Block, variable, list, and broadcast ids are short.
+`--recursion` and `--pause` are allowed only together with `--lean`. They
+keep the two-procedure form for blocks that call themselves and blocks that
+wait. See [Lean builds](lean.md).
+
+- A `--lean` build with no `--recursion` stops if any custom block calls
+  itself, including two blocks that call each other.
+- A `--lean` build with no `--pause` stops if any custom block waits, calls
+  a block that waits, runs with `warp=False`, or calls a method on another
+  sprite.
+- A loop with no wait can still run long enough for Scratch to let another
+  script in. After about 500 milliseconds, Scratch's engine (and `kitty run`)
+  gives other scripts a turn. A lean block's variables are shared, so that
+  second call can overwrite the first. The build with no `--lean` keeps a
+  private copy for every call.
+
 Additional function limits:
 
 - `*args` supports at most 8 extra positional values.

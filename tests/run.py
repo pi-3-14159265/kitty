@@ -861,6 +861,133 @@ def compile_player():
     return failures
 
 
+def _proccodes(project):
+    codes = []
+    for target in project["targets"]:
+        for block in target["blocks"].values():
+            if isinstance(block, dict) and block.get("opcode") == "procedures_prototype":
+                codes.append(block["mutation"]["proccode"])
+    return codes
+
+
+def _resource_ids(project):
+    found = []
+    for target in project["targets"]:
+        found.extend(target.get("variables", {}))
+        found.extend(target.get("lists", {}))
+        found.extend(target.get("broadcasts", {}))
+        found.extend(target.get("blocks", {}))
+    return [item for item in found if isinstance(item, str)]
+
+
+def compile_lean():
+    """--lean drops the per-call frame, unless --recursion or --pause asks to keep it."""
+    import re
+    from comp import _short_id
+
+    failures = []
+    made = [_short_id(number) for number in range(1, 5000)]
+    if len(set(made)) != len(made) or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,2}", item) for item in made):
+        failures.append("lean: short ids are not unique 1-3 character ids")
+    if TMP.exists():
+        shutil.rmtree(TMP)
+    TMP.mkdir()
+    try:
+        script = TMP / "cat.py"
+        script.write_text(
+            "import kitty\n"
+            "def double(n):\n"
+            "    total = n * 2\n"
+            "    return total\n"
+            "def factorial(n):\n"
+            "    if n < 2:\n"
+            "        return 1\n"
+            "    return n * factorial(n - 1)\n"
+            "def nap():\n"
+            "    kitty.wait(0.1)\n"
+            "def poke():\n"
+            "    nap()\n"
+            "def pure(n):\n"
+            "    return n + 1\n"
+            "@kitty.block(warp=False)\n"
+            "def walk():\n"
+            "    kitty.move(1)\n"
+            "@kitty.green_flag\ndef start():\n"
+            "    kitty.say(double(4))\n",
+            encoding="utf-8",
+        )
+        try:
+            comp(script, TMP / "plain.sb3", lean=True)
+            failures.append("lean: a recursive function compiled without --recursion")
+        except CompileError as exc:
+            text = str(exc)
+            if "factorial" not in text or "--recursion" not in text:
+                failures.append(f"lean recursion: {exc}")
+            if "nap" not in text or "--pause" not in text:
+                failures.append(f"lean pause: {exc}")
+            if "poke" not in text:
+                failures.append(f"lean pause caller: {exc}")
+        try:
+            comp(script, TMP / "flags.sb3", recursion=True)
+            failures.append("lean: --recursion compiled without --lean")
+        except CompileError as exc:
+            if "--lean" not in str(exc):
+                failures.append(f"lean flags: {exc}")
+        if cli.main(["build", "--recursion", str(script), "-o", str(TMP / "cli.sb3")]) == 0:
+            failures.append("lean: kitty build --recursion succeeded without --lean")
+
+        plain = _project_json(comp(script, TMP / "framed.sb3"))
+        if not any(re.fullmatch(r"[blvc][0-9]{18}", item) for item in _resource_ids(plain)):
+            failures.append("lean: the normal build no longer uses long ids")
+        if not any(code.startswith("double run") for code in _proccodes(plain)):
+            failures.append("lean: the normal build no longer frames double")
+
+        allowed = _project_json(comp(
+            script, TMP / "allowed.sb3", lean=True, recursion=True, pause=True,
+        ))
+        codes = _proccodes(allowed)
+        sprite = next(target for target in allowed["targets"] if target["name"] == "cat")
+        names = {item[0] for item in sprite["variables"].values()}
+        lists = {item[0] for item in sprite["lists"].values()}
+        if "double total" not in names:
+            failures.append(f"lean: double's local is not a variable ({names})")
+        if any(name.startswith("double ") for name in lists):
+            failures.append(f"lean: double still has framed lists ({lists})")
+        if any(code.startswith("double run") for code in codes):
+            failures.append(f"lean: double still has a runner ({codes})")
+        if not any(code.startswith("factorial run") for code in codes):
+            failures.append("lean: factorial was not framed with --recursion")
+        if not any(code.startswith("nap run") for code in codes) or not any(code.startswith("poke run") for code in codes):
+            failures.append(f"lean: a waiting block was not framed ({codes})")
+        if any(code.startswith("pure run") for code in codes):
+            failures.append("lean: pure was framed even though it never waits")
+        if not any(code.startswith("walk run") for code in codes):
+            failures.append("lean: warp=False was not framed with --pause")
+        ids = _resource_ids(allowed)
+        if not ids or any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,2}", item) for item in ids):
+            failures.append(f"lean: ids are not short ({ids[:8]})")
+
+        try:
+            comp(PROJECT, TMP / "suite-lean.sb3", lean=True)
+            failures.append("lean: the suite compiled without --recursion and --pause")
+        except CompileError as exc:
+            text = str(exc)
+            if "--recursion" not in text or "--pause" not in text:
+                failures.append(f"lean suite: {exc}")
+        suite = _project_json(comp(PROJECT, TMP / "suite-lean.sb3", lean=True, recursion=True, pause=True))
+        suite_codes = _proccodes(suite)
+        if not any(code.startswith("factorial run") for code in suite_codes):
+            failures.append("lean suite: factorial was not framed")
+        if any(code.startswith("clamp run") for code in suite_codes):
+            failures.append("lean suite: clamp was framed")
+        suite_ids = _resource_ids(suite)
+        if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,3}", item) for item in suite_ids):
+            failures.append("lean suite: an id is longer than 4 characters")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    return failures
+
+
 def compile_rejects():
     failures = []
     if TMP.exists():
@@ -968,7 +1095,8 @@ def run_suites_on_scratch():
         folder = TMP / "roundtrip"
         decomp.decomp(SUITE, folder)
         rebuilt = comp(folder, TMP / "roundtrip.sb3")
-        for label, sb3 in (("built suite", SUITE), ("build, decomp, recomp", rebuilt)):
+        lean = comp(PROJECT, TMP / "lean.sb3", lean=True, recursion=True, pause=True)
+        for label, sb3 in (("built suite", SUITE), ("build, decomp, recomp", rebuilt), ("lean", lean)):
             result, how = run_on_scratch(sb3)
             if result is None:
                 failures.append(f"on Scratch, {label}: {how}")
@@ -1016,6 +1144,7 @@ def main():
     problems.extend(compile_loop_tests())
     problems.extend(compile_images())
     problems.extend(compile_language())
+    problems.extend(compile_lean())
     problems.extend(compile_decomp())
     problems.extend(compile_player())
     problems.extend(compile_rejects())

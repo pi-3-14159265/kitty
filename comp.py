@@ -123,6 +123,33 @@ _STAR_LIMIT = 8
 _KW_LIMIT = 4
 _STAGE_WIDTH = 480
 _STAGE_HEIGHT = 360
+# Custom blocks that give the screen a chance to run another script.
+_YIELDS = frozenset({
+    "wait",
+    "wait_until",
+    "ask",
+    "broadcast_and_wait",
+    "glide_to",
+    "glide_to_xy",
+    "say_for",
+    "think_for",
+    "play_until_done",
+    "switch_backdrop_and_wait",
+})
+_SHORT_LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_SHORT_ALL = _SHORT_LETTERS + "0123456789"
+
+
+def _short_id(number):
+    """1 character, then 2, then 3, and so on. The first character is always a letter."""
+    number -= 1
+    chars = [_SHORT_LETTERS[number % 52]]
+    number //= 52
+    while number:
+        number -= 1
+        chars.append(_SHORT_ALL[number % 62])
+        number //= 62
+    return "".join(chars)
 
 _COSTUME_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <circle cx="32" cy="32" r="28" fill="#4C97FF" stroke="#3373CC" stroke-width="2"/>
@@ -265,11 +292,14 @@ class Proc:
 
 
 class Ids:
-    def __init__(self):
+    def __init__(self, short=False):
         self._n = 0
+        self.short = short
 
     def _next(self, prefix):
         self._n += 1
+        if self.short:
+            return _short_id(self._n)
         return f"{prefix}{self._n:018d}"
 
     def block(self):
@@ -286,8 +316,11 @@ class Ids:
 
 
 class Project:
-    def __init__(self):
-        self.ids = Ids()
+    def __init__(self, lean=False, recursion=False, pause=False):
+        self.ids = Ids(short=lean)
+        self.lean = lean
+        self.allow_recursion = recursion
+        self.allow_pause = pause
         self.shared_vars = {}
         self.shared_lists = {}
         self.broadcasts = {}
@@ -371,14 +404,21 @@ def comp(scripts, output=None, warnings=None):
     scripts: a path, or a list of paths. A directory adds every .py file in it.
     output: the .sb3 to write. Defaults to the first script's name with a .sb3 suffix.
     warnings: optional list that receives non-fatal import warnings.
+    lean: custom blocks that cannot call themselves and never wait become one procedure.
+    recursion: with lean, custom blocks that call themselves keep a frame for each call.
+    pause: with lean, custom blocks that wait keep a frame for each call.
     Returns the output path.
     """
+    if not lean and (recursion or pause):
+        names = [flag for flag, enabled in (("--recursion", recursion), ("--pause", pause)) if enabled]
+        word = "is" if len(names) == 1 else "are"
+        raise CompileError(f"{' and '.join(names)} {word} used with --lean")
     warnings = [] if warnings is None else warnings
     paths = _script_paths(scripts)
     if not paths:
         raise CompileError("no Python scripts to compile")
     destination = Path(output) if output else _default_output(paths)
-    project = Project()
+    project = Project(lean=lean, recursion=recursion, pause=pause)
     project.warnings = warnings
     classes, units = _load_program(paths, warnings)
     instances = _program_instances(classes, units)
@@ -1104,6 +1144,15 @@ class Target:
         self.start = {}
         self.start_node = None
         self.proccodes = set()
+        self._frame_ready = False
+        self._frame_choice = {}
+        self._fn_parent = {}
+        self._fn_by_id = {}
+        self._fn_stack = []
+        self._edges = {}
+        self._pausing = set()
+        self._cyclic = set()
+        self._classifying = set()
 
     def prepare_sprite(self, inst):
         cls = inst.blueprint
@@ -2442,7 +2491,7 @@ class Target:
         frame, inits = self._prepare_locals(lowered, fn.name, [], fn)
         self.scope.append(frame)
         try:
-            self._compile_nested(lowered, fn.name)
+            self._compile_nested(lowered, fn.name, fn)
             heads.extend(inits)
             heads.extend(self._compile_stmts(lowered))
         finally:
@@ -2720,8 +2769,344 @@ class Target:
                 return "boolean"
         return "number"
 
+    def _prepare_lean(self):
+        """Decide which custom blocks can skip the per-call frame.
+
+        A block keeps its frame when it can be running twice in the same clone:
+        it calls itself, or it waits (so another script can call it). --recursion
+        and --pause allow those. Everything else is one procedure, and its locals
+        are sprite variables.
+        """
+        if self._frame_ready:
+            return
+        self._frame_ready = True
+        seen = set()
+        found = []
+
+        def add(fn, parent):
+            if fn is None or id(fn) in seen:
+                return
+            seen.add(id(fn))
+            self._fn_by_id[id(fn)] = fn
+            self._fn_parent[id(fn)] = parent
+            found.append(fn)
+            for nested in _nested_defs(fn.body):
+                add(nested, fn)
+
+        for proc in self.procedures.values():
+            add(proc.fn, None)
+        for fn in found:
+            calls = set()
+            pauses = set()
+            self._scan_fn(fn, calls, pauses)
+            self._edges[id(fn)] = calls
+            if pauses or self._fn_refreshes(fn):
+                self._pausing.add(id(fn))
+        self._mark_cycles()
+        changed = True
+        while changed:
+            changed = False
+            for fn in found:
+                if id(fn) in self._pausing:
+                    continue
+                if any(callee in self._pausing for callee in self._edges.get(id(fn), ())):
+                    self._pausing.add(id(fn))
+                    changed = True
+        problems = []
+        for fn in found:
+            message = self._lean_message(fn)
+            if message:
+                problems.append(f"{self.path}:{getattr(fn, 'lineno', '?')}: {message}")
+                self._frame_choice[id(fn)] = ("frame", message)
+            elif id(fn) in self._cyclic or id(fn) in self._pausing:
+                self._frame_choice[id(fn)] = ("frame", None)
+            else:
+                self._frame_choice[id(fn)] = ("lean", None)
+        if problems:
+            raise CompileError("\n".join(problems))
+
+    def _lean_message(self, fn):
+        name = fn.name
+        recurs = id(fn) in self._cyclic and not self.project.allow_recursion
+        waits = id(fn) in self._pausing and not self.project.allow_pause
+        parts = []
+        if recurs:
+            parts.append(
+                f"{name} calls itself, or calls something that calls it. "
+                "A lean build leaves recursion out. Pass --recursion to allow it."
+            )
+        if waits:
+            parts.append(
+                f"{name} waits, or calls something that waits, so another script can run it. "
+                "A lean build leaves that out. Pass --pause to allow it."
+            )
+        return " ".join(parts)
+
+    def _mark_cycles(self):
+        color = {}
+        stack = []
+
+        def walk(node):
+            color[node] = 1
+            stack.append(node)
+            for nxt in self._edges.get(node, ()):
+                if color.get(nxt) == 1:
+                    index = stack.index(nxt)
+                    self._cyclic.update(stack[index:])
+                elif color.get(nxt) != 2:
+                    walk(nxt)
+            stack.pop()
+            color[node] = 2
+
+        for node in list(self._edges):
+            if color.get(node) != 2:
+                walk(node)
+
+    def _lean_choice(self, fn):
+        if id(fn) not in self._frame_choice:
+            if self._fn_stack:
+                self._fn_parent.setdefault(id(fn), self._fn_stack[-1])
+            self._classify_one(fn)
+        choice, message = self._frame_choice[id(fn)]
+        if message:
+            self._error(fn, message)
+        return choice
+
+    def _classify_one(self, fn):
+        key = id(fn)
+        if key in self._frame_choice or key in self._classifying:
+            return
+        self._classifying.add(key)
+        self._fn_by_id[key] = fn
+        calls = set()
+        pauses = set()
+        self._scan_fn(fn, calls, pauses)
+        self._edges[key] = calls
+        if pauses or self._fn_refreshes(fn):
+            self._pausing.add(key)
+        recursive = False
+        for callee in list(calls):
+            if callee == key or callee in self._classifying:
+                recursive = True
+                continue
+            target = self._fn_by_id.get(callee)
+            if target is None:
+                continue
+            self._link_parent(fn, target)
+            self._classify_one(target)
+            if callee in self._pausing:
+                self._pausing.add(key)
+            if self._reaches(callee, key):
+                recursive = True
+        if recursive or self._reaches(key, key):
+            self._cyclic.add(key)
+        message = self._lean_message(fn)
+        if message:
+            self._frame_choice[key] = ("frame", message)
+        elif key in self._cyclic or key in self._pausing:
+            self._frame_choice[key] = ("frame", None)
+        else:
+            self._frame_choice[key] = ("lean", None)
+        self._classifying.discard(key)
+
+    def _link_parent(self, fn, callee):
+        if id(callee) in self._fn_parent:
+            return
+        for nested in _nested_defs(fn.body):
+            if nested is callee:
+                self._fn_parent[id(callee)] = fn
+                return
+        parent = self._fn_parent.get(id(fn))
+        if parent is not None:
+            self._fn_parent[id(callee)] = parent
+
+    def _reaches(self, start, target):
+        seen = set()
+
+        def walk(node):
+            if node in seen:
+                return False
+            seen.add(node)
+            for nxt in self._edges.get(node, ()):
+                if nxt == target or walk(nxt):
+                    return True
+            return False
+
+        for nxt in self._edges.get(start, ()):
+            if nxt == target or walk(nxt):
+                return True
+        return False
+
+    def _fn_refreshes(self, fn):
+        for proc in self.procedures.values():
+            if proc.fn is fn:
+                return proc.warp is False
+        kind, info = self._function_kind(fn)
+        return kind == "block" and info.get("warp", True) is False
+
+    def _scan_fn(self, fn, calls, pauses):
+        for stmt in fn.body:
+            if isinstance(stmt, ast.FunctionDef):
+                continue
+            self._scan_node(stmt, fn, calls, pauses)
+
+    def _scan_node(self, node, owner, calls, pauses):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Call) and not isinstance(node.func, ast.Lambda):
+            callee = self._callee_fn(node, owner)
+            if callee is not None:
+                calls.add(id(callee))
+                self._fn_by_id[id(callee)] = callee
+            elif self._call_pauses(node):
+                pauses.add(id(owner))
+        for child in ast.iter_child_nodes(node):
+            self._scan_node(child, owner, calls, pauses)
+
+    def _callee_fn(self, call, owner):
+        if isinstance(call.func, ast.Name):
+            return self._resolve_fn(call.func.id, owner)
+        if _is_super_call(call):
+            owner_cls = self.super_class or self.blueprint
+            if owner_cls is None:
+                return None
+            found = _find_super_method(owner_cls, call.func.attr)
+            if found is None:
+                return None
+            return self._block_fn(found[1])
+        if isinstance(call.func, ast.Attribute) and self._attr_owner(call.func.value) == "self":
+            name = call.func.attr
+            if self.blueprint is not None and name in self.blueprint.methods:
+                return self._block_fn(self.blueprint.methods[name])
+            return self._block_fn(self._resolve_fn(name, owner))
+        return None
+
+    def _block_fn(self, fn):
+        """A custom block. Event scripts are not calls, so they stay out of the frame map."""
+        if fn is None or self._function_kind(fn)[0] != "block":
+            return None
+        return fn
+
+    def _resolve_fn(self, name, fn):
+        if fn is not None:
+            for nested in _nested_defs(fn.body):
+                if nested.name == name:
+                    found = self._block_fn(nested)
+                    if found is not None:
+                        return found
+            current = fn
+            while current is not None:
+                if current.name == name:
+                    found = self._block_fn(current)
+                    if found is not None:
+                        return found
+                parent = self._fn_parent.get(id(current))
+                if parent is not None:
+                    for nested in _nested_defs(parent.body):
+                        if nested.name == name:
+                            found = self._block_fn(nested)
+                            if found is not None:
+                                return found
+                current = parent
+        proc = self.procedures.get(name)
+        if isinstance(proc, Proc) and proc.fn is not None:
+            return self._block_fn(proc.fn)
+        symbol = self.symbols.get(name)
+        if isinstance(symbol, Proc) and symbol.fn is not None:
+            return self._block_fn(symbol.fn)
+        return None
+
+    def _call_pauses(self, call):
+        name = self._block_name(call.func)
+        if name in _YIELDS:
+            return True
+        if not isinstance(call.func, ast.Attribute):
+            return False
+        subject = self._attr_owner(call.func.value)
+        if not subject or subject in {"self", "kitty"} or subject not in self.project.instances:
+            return False
+        if call.func.attr in _OF_PROPERTIES and not call.args and not call.keywords:
+            return False
+        return True
+
+    def _compile_lean_proc(self, fn, proc):
+        saved = (self.frame_arg, self.scope_args, self.frame_lists, self.span_lists, self.current_proc, self.frame_depth)
+        self.frame_arg = None
+        self.scope_args = list(proc.scope_args)
+        self.frame_lists = None
+        self.span_lists = None
+        self.current_proc = proc
+        self.frame_depth = len(proc.scope_args)
+        proc.owned = []
+        proc.frame_arg = None
+        proc.frame_lists = []
+        proc.free_list = None
+        proc.impl = None
+        proc.frame_result_vars = list(proc.results) if proc.results and proc.yields not in {"list", "dict"} else []
+        try:
+            lowered = self._rewrite_arg_loops(list(fn.body), proc)
+            lowered = self._lower_control(lowered)
+            previous = self.return_proc
+            previous_done = self.needs_done
+            previous_done_name = self.done_name
+            self.return_proc = proc if proc.returns else None
+            self.needs_done = False
+            self.done_name = f"done {proc.name}" if proc.returns else None
+            try:
+                if proc.returns:
+                    if not _contains_return(lowered):
+                        label = "boolean" if proc.returns == "boolean" else "number"
+                        self._error(fn, f"a {label} function must return a value")
+                    lowered = self._lower_returns(lowered)
+                elif _contains_return(lowered):
+                    self._error(fn, "return belongs in a @kitty.number or @kitty.boolean function")
+                frame, inits = self._prepare_locals(lowered, proc.name, proc.user_params, fn)
+                if proc.star:
+                    frame[proc.star.name] = proc.star
+                    frame[proc.star.count.name] = proc.star.count
+                if proc.kw:
+                    frame[proc.kw.name] = proc.kw
+                    frame[proc.kw.count.name] = proc.kw.count
+                resets = self._lean_resets(frame, fn)
+                self.scope.append(frame)
+                try:
+                    self._compile_nested(lowered, proc.name, fn)
+                    body = resets + inits + self._compile_stmts(lowered) + self._lean_epilogue(proc, fn)
+                finally:
+                    self.scope.pop()
+            finally:
+                self.return_proc = previous
+                self.needs_done = previous_done
+                self.done_name = previous_done_name
+            self._define_stack(proc, body, fn)
+        finally:
+            self.frame_arg, self.scope_args, self.frame_lists, self.span_lists, self.current_proc, self.frame_depth = saved
+
+    def _lean_resets(self, frame, node):
+        """Each call starts from zero. A lean local is one sprite variable, so the previous call would otherwise leave its value behind."""
+        heads = []
+        for value in frame.values():
+            if isinstance(value, Var):
+                heads.append(self._store_value(value, Value("lit", 0), node))
+            elif isinstance(value, Lst) and value.ident is None and value.span is None:
+                heads.append(self._raw_clear(value))
+        for var in self.current_proc.frame_result_vars:
+            heads.append(self._store_value(var, Value("lit", 0), node))
+        return heads
+
+    def _lean_epilogue(self, proc, node):
+        heads = []
+        for owner in proc.owned:
+            heads.extend(self._release_ref(owner, node))
+        return heads
+
     def _compile_proc_body(self, fn, proc=None):
         proc = proc or self.procedures[fn.name]
+        if self.project.lean:
+            self._prepare_lean()
+            if self._lean_choice(fn) == "lean":
+                self._compile_lean_proc(fn, proc)
+                return
         saved = (self.frame_arg, self.scope_args, self.frame_lists, self.span_lists, self.current_proc, self.frame_depth)
         depth = len(proc.scope_args)
         frame_arg = Arg(f".frame{depth}", f"frame{depth}", False)
@@ -2780,7 +3165,7 @@ class Target:
                 frame[proc.kw.count.name] = proc.kw.count
             self.scope.append(frame)
             try:
-                self._compile_nested(lowered, proc.name)
+                self._compile_nested(lowered, proc.name, fn)
                 body = inits + self._compile_stmts(lowered) + self._epilogue(proc, fn)
             finally:
                 self.scope.pop()
@@ -2862,7 +3247,16 @@ class Target:
         heads.append(self._add_item(proc.free_list, Value("arg", proc.frame_arg), node))
         return heads
 
-    def _compile_nested(self, stmts, owner_name):
+    def _compile_nested(self, stmts, owner_name, owner_fn=None):
+        if owner_fn is not None:
+            self._fn_stack.append(owner_fn)
+        try:
+            self._compile_nested_body(stmts, owner_name)
+        finally:
+            if owner_fn is not None:
+                self._fn_stack.pop()
+
+    def _compile_nested_body(self, stmts, owner_name):
         found = _nested_defs(stmts)
         procs = []
         for fn in found:
@@ -5472,7 +5866,10 @@ class Target:
                 )
                 if self.current_proc is not None and frame[name].ident is not None:
                     self.current_proc.owned.append(frame[name])
-        if self.frame_arg is not None:
+        # A parameter used from a nested function has to be a real variable.
+        # The framed path already copies every parameter; a lean block does too,
+        # so a nested read or nonlocal still sees this call's value.
+        if self.frame_arg is not None or (self.project.lean and self.current_proc is not None):
             for param in params:
                 if isinstance(frame.get(param.name), Arg):
                     var = self._bind_var(None, f"{qual} {param.name}", 0, False, False, owner, keep_local=True)
@@ -7613,10 +8010,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Compile kitty Python scripts into a Scratch .sb3 file")
     parser.add_argument("scripts", nargs="+", help="Python scripts or a directory of them. stage.py becomes the stage")
     parser.add_argument("-o", "--output", help="output .sb3 path")
+    parser.add_argument("--lean", action="store_true",
+                        help="compile custom blocks that never wait and never call themselves as one procedure")
+    parser.add_argument("--recursion", action="store_true",
+                        help="with --lean, allow custom blocks that call themselves")
+    parser.add_argument("--pause", action="store_true",
+                        help="with --lean, allow custom blocks that wait")
     args = parser.parse_args(argv)
     warnings = []
     try:
-        destination = comp(args.scripts, args.output, warnings)
+        destination = comp(
+            args.scripts, args.output, warnings,
+            lean=args.lean, recursion=args.recursion, pause=args.pause,
+        )
     except CompileError as exc:
         print(exc, file=sys.stderr)
         return 1

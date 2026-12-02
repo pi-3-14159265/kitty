@@ -68,3 +68,5 @@ at `0`. To read the first Kitty list item, use `items[0]`.
 - Scratch colors and menu choices are still used in Kitty calls.
 - Kitty is a Scratch compiler. It does not run ordinary Python libraries or
   local files when the `.sb3` is opened.
+- `--lean` changes the Scratch blocks behind a custom block. The Python you
+  write stays the same. See [Lean builds](lean.md).

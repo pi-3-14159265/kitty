@@ -2,7 +2,7 @@
 
 ### kitty.wait
 
-Pause this script. Other scripts can run during the pause. Inside a custom block, this is also what lets the screen draw between steps. See [Screen refresh](functions.md#screen-refresh).
+Pause this script. Other scripts can run during the pause. Inside a custom block, this is also what lets the screen draw between steps. See [Screen refresh](functions.md#screen-refresh). Under `--lean`, a custom block that waits keeps a private copy of its variables only when you pass `--pause`. See [Lean builds](lean.md).
 
 **seconds:** how long to wait.
 

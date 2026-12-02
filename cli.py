@@ -52,6 +52,12 @@ def main(argv=None):
     )
     build.add_argument("scripts", nargs="+", help="Python files or a directory")
     build.add_argument("-o", "--output", help="output .sb3 path")
+    build.add_argument("--lean", action="store_true",
+                       help="compile custom blocks that never wait and never call themselves as one procedure")
+    build.add_argument("--recursion", action="store_true",
+                       help="with --lean, allow custom blocks that call themselves")
+    build.add_argument("--pause", action="store_true",
+                       help="with --lean, allow custom blocks that wait")
 
     run = subparsers.add_parser("run", help="play an .sb3 file in your browser")
     run.add_argument("source", help="the .sb3 file to play")
@@ -83,7 +89,16 @@ def main(argv=None):
         return run_main([args.source, *options])
     if args.command in {"build", "compile", "comp"}:
         from comp import main as build_main
-        return build_main(["--output", args.output, *args.scripts]) if args.output else build_main(args.scripts)
+        forwarded = []
+        if args.lean:
+            forwarded.append("--lean")
+        if args.recursion:
+            forwarded.append("--recursion")
+        if args.pause:
+            forwarded.append("--pause")
+        if args.output:
+            forwarded.extend(["--output", args.output])
+        return build_main([*forwarded, *args.scripts])
 
     from decomp import main as decompile_main
     return decompile_main(args.source, args.directory)
