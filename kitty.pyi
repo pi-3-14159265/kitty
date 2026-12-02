@@ -1163,7 +1163,9 @@ def contains(container: Any, item: Value) -> bool:
     """
     ...
 
-def variable(name: str, value: Value = 0, *, shared: bool = False, show: bool = False) -> Any:
+def variable(
+    name: str, value: Value = 0, *, shared: bool = False, show: bool = False, cloud: bool = False,
+) -> Any:
     """Declare a variable when you want a Scratch name, a monitor, or a shared value.
 
     Args:
@@ -1171,6 +1173,11 @@ def variable(name: str, value: Value = 0, *, shared: bool = False, show: bool = 
         value: The starting value.
         shared: True puts the variable on the stage, so every sprite can see it.
         show: True shows the monitor.
+        cloud: True makes a cloud variable, shared with everyone playing the
+            project: on scratch.mit.edu, or between the tabs of one
+            `kitty run`. It holds a number, or text that is a number, of up to
+            256 characters. Its Scratch name starts with a cloud, and it is on
+            the stage for every sprite.
     """
     ...
 

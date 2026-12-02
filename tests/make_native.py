@@ -158,6 +158,7 @@ helper.script([
     helper.new("event_whenbroadcastreceived", fields={"BROADCAST_OPTION": ["ping", "bPing"]}),
     helper.new("data_setvariableto", {"VALUE": ("rep", helper.join(("text", "ping "), ("var", "message", "vMsg")))}, {"VARIABLE": ["seen", "vSeen"]}),
     helper.new("data_changevariableby", {"VALUE": ("num", 0)}, {"VARIABLE": ["score", "vScore"]}),
+    helper.new("data_changevariableby", {"VALUE": ("num", 1)}, {"VARIABLE": ["☁ high", "vCloud"]}),
 ], 0, 0)
 
 # ---------------------------------------------------------------- Hero
@@ -268,7 +269,9 @@ b.blocks["floatvar"] = [12, "lives", "vLives", 400, 1900]
 targets = [
     {
         "isStage": True, "name": "Stage",
-        "variables": {"vScore": ["score", 0], "vCloud": ["☁ high", 7, True], "vMsg": ["message", "hi there"]},
+        "variables": {"vScore": ["score", 0], "vCloud": ["☁ high", 7, True], "vMsg": ["message", "hi there"],
+                      # Scratch saves a cloud value as text once the cloud has changed it, or once a script set it to text.
+                      "vCode": ["☁ code", "0042", True], "vOdd": ["☁ odd", "hi", True]},
         "lists": {"lLog": ["log", []]},
         "broadcasts": {"bPing": "ping", "bDone": "done"},
         "blocks": stage.blocks, "comments": {},

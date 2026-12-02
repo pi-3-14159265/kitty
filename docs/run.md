@@ -56,9 +56,16 @@ Playing game.sb3 at http://127.0.0.1:52133/
 - The first lines sum up the file: each sprite's costumes, sounds, scripts, and blocks, and the extensions it uses.
 - `[server]` lines are the files the page loads.
 - `[player]` lines come from the page: each hat block that starts scripts, what sprites say and think, questions and answers, the buttons you press, when every script has finished, and any warning or error.
+- `[cloud]` lines are cloud variable changes, and the player who made each one.
 
 A line that repeats is counted instead of printed again, and at most 40 lines a
 second are printed.
+
+## Cloud variables
+
+Every page playing the project shares its cloud variables, so each browser
+tab is one player. Add `?user=Ada` to the address to choose the name
+`kitty.username()` gives. See [Cloud variables](cloud.md#play-with-two-players).
 
 ## Reload when the file changes
 
@@ -88,7 +95,7 @@ kitty build game.py
 - Text to Speech and Translate need Scratch's online services, Video Sensing
   needs a camera feed, and hardware extensions such as micro:bit and LEGO need
   Scratch Link. The player has none of these.
-- Cloud variables stay on this computer.
+- Cloud variables are shared between the pages on this computer only.
 - `kitty.loudness()` needs the microphone. The browser asks first, and
   loudness is -1 until you allow it.
 - A key pressed again while its `@kitty.when_key` script is still running is

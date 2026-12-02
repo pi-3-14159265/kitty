@@ -154,7 +154,8 @@ kitty build folder/
 `kitty run game.sb3` plays an `.sb3` file in your browser. Scratch's engine
 is bundled in Kitty, so the browser is all it needs: no Node.js, no git, and
 no internet connection. `--verbose` prints what the project does while it
-plays.
+plays. Cloud variables (`kitty.variable("high", 0, cloud=True)`) are shared
+between every tab playing the project, so two tabs are two players.
 
 One source file produces an adjacent `.sb3` file. Multiple source files
 produce `project.sb3` by default. Use `-o` to select an output name. A
@@ -169,6 +170,7 @@ directory compiles eligible `.py` files directly inside that directory.
 - [Sprites and targets](https://github.com/pi-3-14159265/kitty/wiki/sprites)
 - [API reference](https://github.com/pi-3-14159265/kitty/wiki/reference)
 - [Play a project: kitty run](https://github.com/pi-3-14159265/kitty/wiki/run)
+- [Cloud variables](https://github.com/pi-3-14159265/kitty/wiki/cloud)
 - [Turn a Scratch project into Python](https://github.com/pi-3-14159265/kitty/wiki/decompile)
 - [Limitations](https://github.com/pi-3-14159265/kitty/wiki/limitations)
 

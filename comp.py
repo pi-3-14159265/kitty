@@ -19,6 +19,7 @@ import ast
 import hashlib
 import json
 import math as _math
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -154,6 +155,7 @@ class Var:
         self.shared = shared
         self.frame = None
         self.boolean = False
+        self.cloud = False
 
 
 class Lst:
@@ -346,6 +348,23 @@ _OF_PROPERTIES = {
 }
 
 
+# What Scratch's cloud keeps: a number, or text that is one, of up to 256 characters.
+_CLOUD_NUMBER = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _cloud_value_ok(value):
+    """Whether a cloud variable can start at this value. Text such as "0042" keeps every digit."""
+    if _is_number(value):
+        return _math.isfinite(value)
+    return isinstance(value, str) and len(value) <= 256 and _CLOUD_NUMBER.fullmatch(value) is not None
+
+
+def _cloud_mismatch(scratch, cloud_here):
+    name = scratch.removeprefix("☁ ")
+    where = "here but not in another file" if cloud_here else "in another file but not here"
+    return f"variable {name!r} is a cloud variable {where}. Give it cloud=True in both files, or in neither"
+
+
 def comp(scripts, output=None, warnings=None):
     """Compile one or more kitty Python scripts into an .sb3 file.
 
@@ -410,6 +429,12 @@ def comp(scripts, output=None, warnings=None):
     # start_with(layer=...) orders sprites from the back. Sprites without one keep their order, in front.
     sprites.sort(key=lambda sprite: sprite.start.get("layer", _math.inf))
     built.extend(sprite.emit(index) for index, sprite in enumerate(sprites, start=1))
+    clouds = sum(1 for var in project.shared_vars.values() if var.cloud)
+    if clouds > 10:
+        warnings.append(
+            f"{clouds} cloud variables: Scratch's website keeps only the first 10 as cloud variables, "
+            "and the rest stop sharing. kitty run shares all of them"
+        )
     payload = {
         "targets": built,
         "monitors": project.monitors,
@@ -616,10 +641,8 @@ def _base_names(node):
 
 
 def _sprite_kind(name, class_nodes, stack=()):
-    if name == "Sprite":
-        return "sprite"
-    if name == "Stage":
-        return "stage"
+    if name in ("Sprite", "Stage"):
+        return name.lower()
     if name in stack:
         raise CompileError(f"class {name} inherits itself")
     if name not in class_nodes:
@@ -1471,7 +1494,11 @@ class Target:
         data = {
             "isStage": self.is_stage,
             "name": "Stage" if self.is_stage else self.name,
-            "variables": {var.vid: [var.name, var.initial] for var in self._emitted_vars()},
+            # A third item, true, marks a cloud variable.
+            "variables": {
+                var.vid: [var.name, var.initial, True] if var.cloud else [var.name, var.initial]
+                for var in self._emitted_vars()
+            },
             "lists": {lst.lid: [lst.name, lst.initial] for lst in self._emitted_lists()},
             "broadcasts": self.project.broadcasts if self.is_stage else {},
             "blocks": self.blocks,
@@ -1600,7 +1627,15 @@ class Target:
                 self._error(call, "variable name must be text")
             if isinstance(initial, bool) or not isinstance(initial, (int, float, str)):
                 self._error(call, "variable value must be a number or text")
-            self._bind_var(py_name or scratch, scratch, initial, bool(kwargs.get("shared", False)), bool(kwargs.get("show", False)), call)
+            cloud = bool(kwargs.get("cloud", False))
+            if cloud:
+                # Scratch's cloud keeps numbers only, on the stage, with names that start with a cloud.
+                if not _cloud_value_ok(initial):
+                    self._error(call, "a cloud variable starts at a number, such as 0 or \"0042\", because Scratch's cloud keeps numbers only")
+                if not scratch.startswith("☁ "):
+                    scratch = "☁ " + scratch
+            shared = cloud or bool(kwargs.get("shared", False))
+            self._bind_var(py_name or scratch, scratch, initial, shared, bool(kwargs.get("show", False)), call, cloud=cloud)
         elif kind == "list":
             scratch = args[0] if args else kwargs.get("name")
             initial = args[1] if len(args) > 1 else kwargs.get("value", [])
@@ -1660,16 +1695,24 @@ class Target:
         else:
             self._error(call, f"unknown declaration {kind}")
 
-    def _bind_var(self, py_name, scratch, initial, shared, show, node, keep_local=False):
+    def _bind_var(self, py_name, scratch, initial, shared, show, node, keep_local=False, cloud=False):
         if py_name is None and keep_local:
             scratch = _unused_name(scratch, self.scratch_vars)
         if self.is_stage and not keep_local:
             shared = True
-        existing = self.project.shared_vars_by_name().get(scratch)
+        by_name = self.project.shared_vars_by_name()
+        existing = by_name.get(scratch)
+        if shared and not keep_local and existing is None:
+            # cloud=True turns 'high' into '☁ high', so a file that leaves cloud out names another variable.
+            twin = by_name.get(scratch[2:] if scratch.startswith("☁ ") else "☁ " + scratch)
+            if twin is not None and twin.cloud != cloud:
+                self._error(node, _cloud_mismatch(scratch, cloud))
         if shared and not keep_local and existing is not None and scratch not in self.scratch_vars:
             # Another file declared this variable for all sprites. This file uses the same one.
             if existing.initial != _scratch_literal(initial):
                 self._error(node, f"variable {scratch!r} for all sprites starts at {existing.initial!r} in another file")
+            if existing.cloud != cloud:
+                self._error(node, _cloud_mismatch(scratch, cloud))
             self.scratch_vars[scratch] = existing
             self._bind_shared_name(py_name, existing, node)
             if show:
@@ -1678,6 +1721,7 @@ class Target:
         if scratch in self.scratch_vars or existing is not None:
             self._error(node, f"variable {scratch!r} is already declared")
         var = Var(scratch, self.project.ids.var(), _scratch_literal(initial), shared)
+        var.cloud = cloud
         if keep_local and self.frame_arg is not None:
             lst = self._bind_list(None, scratch, [], False, False, node, keep_local=True, frame_items=False)
             var.frame = (lst, self.frame_arg)
@@ -6547,6 +6591,8 @@ class Target:
         return self._binary("operator_equals", "text", "OPERAND1", Value("var", match), "OPERAND2", Value("lit", 1), True, node), heads
 
     def _split_text(self, text, sep, node):
+        if not sep:
+            sep = " "
         if not self.hoist_stack:
             self._error(node, "use this inside a script")
         dest = self._hidden_list(node)

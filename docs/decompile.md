@@ -79,6 +79,7 @@ def on_green_flag():
 - `resolution=2` is written for bitmaps Scratch saved at double size. See [Drawn at double size](costumes-sounds-and-names.md#drawn-at-double-size).
 - `kitty.start_with(...)` is how the sprite starts when the project opens: where it is, its size, its costume, whether it shows, and its layer. See [kitty.start_with](costumes-sounds-and-names.md#kittystart_with).
 - A variable for all sprites lives in `stage.py`. A sprite file that uses it declares it again with `shared=True` and the same starting value, and both files use the one variable. See [Sprites](sprites.md#sprites).
+- A cloud variable stays one: `high = kitty.variable("high", 7, cloud=True)` in `stage.py`, and the same line in each sprite file that uses it. A value Scratch saved as text, such as `"0042"`, is kept as text so no digit is lost. A cloud variable that holds text that is not a number starts at 0, with a warning. See [Cloud variables](cloud.md#cloud-variables).
 - A Scratch list becomes `kitty.list(..., scratch=True)`: the items stay in that one Scratch list.
 - `global` names the variables a function changes. See [Names and scope](names-and-scope.md).
 
@@ -139,7 +140,6 @@ Scratch comments become Python comments.
 
 ## What changes after a rebuild
 
-- A cloud variable becomes an ordinary variable.
 - `bag[i - 1]` with `i` at 0 or below counts from the end of the list in Kitty. Scratch gives nothing for item 0.
 - Monitors that showed come back at the top-left of the stage.
 - A custom block's inputs move to the end of its label: `jump (5) high` becomes `jump high (5)`.

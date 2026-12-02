@@ -521,9 +521,18 @@ def compile_decomp():
         warnings = []
         folder = TMP / "native"
         decomp.decomp(NATIVE, folder, warnings)
-        expected = ["cloud variable '☁ high'", "music_playDrumForBeats has no Kitty block"]
+        expected = ["cloud variable '☁ odd' was 'hi'", "music_playDrumForBeats has no Kitty block"]
         if len(warnings) != len(expected) or not all(any(e in w for w in warnings) for e in expected):
             failures.append(f"decomp native: warnings were {warnings}")
+        # A cloud variable stays one: the stage declares it, and so does each sprite that uses it.
+        # Text that is a number keeps every digit. Other text starts at 0: Scratch's cloud keeps numbers only.
+        declared = [("stage.py", 'high = kitty.variable("high", 7, cloud=True)'),
+                    ("stage.py", 'code = kitty.variable("code", "0042", cloud=True)'),
+                    ("stage.py", 'odd = kitty.variable("odd", 0, cloud=True)'),
+                    ("Helper.py", 'high = kitty.variable("high", 7, cloud=True)')]
+        for file_name, line in declared:
+            if line not in (folder / file_name).read_text(encoding="utf-8"):
+                failures.append(f"decomp native: {file_name} has no {line!r}")
         hero_source = (folder / "Hero.py").read_text(encoding="utf-8")
         for line in ("@kitty.block(warp=False)", 'bag.insert(0, "first")', "elif score == 0:", "log.append(bag[1])",
                      'kitty.join("007", "1.50")', "kitty.costume(\"Assets/hero.svg\", center=(10, 20))"):
@@ -550,6 +559,11 @@ def compile_decomp():
                 and block["mutation"]["proccode"].startswith("walk steps fast")]
         if not walk or any(str(warp).lower() != "false" for warp in walk):
             failures.append(f"decomp native: walk runs without screen refresh ({walk})")
+        clouds = {target["name"]: sorted(item for item in target["variables"].values() if item[0].startswith("☁"))
+                  for target in rebuilt["targets"]}
+        want = [["☁ code", "0042", True], ["☁ high", 7, True], ["☁ odd", 0, True]]
+        if clouds != {"Stage": want, "Helper": [], "Hero": []}:
+            failures.append(f"decomp native: the cloud variables were rebuilt as {clouds}, expected {want} on the stage only")
         shown = sorted(monitor["params"].get("VARIABLE") or monitor["params"].get("LIST") for monitor in rebuilt["monitors"])
         if shown != ["bag", "score"]:
             failures.append(f"decomp native: monitors are {shown}")
@@ -587,6 +601,21 @@ LANGUAGE_CASES = [
     ("start_with key", {"cat.py": "import kitty\nkitty.start_with(speed=3)\n"}, "start_with on a sprite takes"),
     ("start_with stage", {"stage.py": "import kitty\nkitty.start_with(x=3)\n"}, "start_with on the stage takes"),
     ("start_with costume", {"cat.py": "import kitty\nkitty.start_with(costume='nope')\n"}, "is not a costume"),
+    (
+        "cloud",
+        {"stage.py": "import kitty\nscore = 3\nhigh = kitty.variable('high', 0, cloud=True)\nbest = kitty.variable('☁ best', 5, cloud=True)\n"
+                     "code = kitty.variable('code', '0042', cloud=True)\n",
+         "cat.py": "import kitty\nhigh = kitty.variable('high', 0, cloud=True)\nclicks = kitty.variable('clicks', 0, cloud=True)\n\n"
+                   "@kitty.green_flag\ndef go():\n    global high, clicks\n    high += 1\n    clicks += 1\n"},
+        None,
+    ),
+    (
+        "cloud mismatch",
+        {"stage.py": "import kitty\nhigh = kitty.variable('high', 0, cloud=True)\n",
+         "cat.py": "import kitty\nhigh = kitty.variable('high', 0, shared=True)\n"},
+        "Give it cloud=True in both files, or in neither",
+    ),
+    ("cloud text", {"stage.py": "import kitty\nname = kitty.variable('name', 'Ada', cloud=True)\n"}, "Scratch's cloud keeps numbers only"),
 ]
 
 
@@ -616,6 +645,12 @@ def compile_language():
                 stage_vars = [item[0] for item in targets["Stage"]["variables"].values()]
                 if stage_vars.count("score") != 1 or targets["cat"]["variables"]:
                     failures.append(f"{name}: variables are {stage_vars} and {targets['cat']['variables']}")
+            if name == "cloud":
+                # Cloud variables live on the stage, named with a cloud, marked by a third item.
+                got = sorted(targets["Stage"]["variables"].values())
+                want = [["score", 3], ["☁ best", 5, True], ["☁ clicks", 0, True], ["☁ code", "0042", True], ["☁ high", 0, True]]
+                if got != want or targets["cat"]["variables"]:
+                    failures.append(f"{name}: variables are {got} and {targets['cat']['variables']}")
             if name == "start_with":
                 cat = targets["cat"]
                 got = (cat["x"], cat["y"], cat["visible"], cat["size"])
@@ -643,8 +678,101 @@ def compile_language():
                 if isinstance(block, dict) and block.get("opcode") == "looks_say"]
         if said != ["3.14159265358979"]:
             failures.append(f"number text: say got {said}")
+
+        # scratch.mit.edu keeps 10 cloud variables; more still build, with a warning.
+        for count, warned in ((10, False), (11, True)):
+            folder = TMP / f"clouds{count}"
+            folder.mkdir()
+            (folder / "stage.py").write_text(
+                "import kitty\n" + "".join(f"c{n} = kitty.variable('c{n}', 0, cloud=True)\n" for n in range(count)),
+                encoding="utf-8",
+            )
+            warnings = []
+            project = _project_json(comp(folder, folder / "out.sb3", warnings))
+            marked = sum(1 for item in project["targets"][0]["variables"].values() if item[2:] == [True])
+            if marked != count or any("cloud variables" in warning for warning in warnings) != warned:
+                failures.append(f"{count} cloud variables: {marked} marked, warnings {warnings}")
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
+    return failures
+
+
+def _cloud_listener(port, token, client):
+    """A page's cloud connection: it collects what the server sends until the stream ends."""
+    import http.client
+    import threading
+
+    got = {"status": None, "events": [], "ready": threading.Event()}
+
+    def listen():
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            connection.request("GET", f"/cloud?token={token}&client={client}")
+            response = connection.getresponse()
+            got["status"] = response.status
+            got["ready"].set()
+            while line := response.fp.readline():
+                if line.startswith(b"data: "):
+                    got["events"].append(json.loads(line[6:]))
+        except OSError:
+            pass
+        finally:
+            got["ready"].set()
+            connection.close()
+
+    got["thread"] = threading.Thread(target=listen, daemon=True)
+    got["thread"].start()
+    got["ready"].wait(10)
+    return got
+
+
+def _check_cloud(project, port, get):
+    """What one page sets in a cloud variable reaches the other pages, and only numbers get in."""
+    import time
+
+    failures = []
+    a = _cloud_listener(port, project.token, "pageA")
+    b = _cloud_listener(port, project.token, "pageB")
+    if (a["status"], b["status"]) != (200, 200):
+        return [f"player: /cloud returned {a['status']} and {b['status']}"]
+    change = {"name": "☁ clicks", "value": "3"}
+    status, _body = get(f"/cloud?token={project.token}&client=pageA", json.dumps(change).encode("utf-8"))
+    if status != 204:
+        failures.append(f"player: a cloud change returned {status}")
+    refused = [
+        ("text", {"name": "☁ clicks", "value": "abc"}, 400),
+        ("too long", {"name": "☁ clicks", "value": "1" * 257}, 400),
+        ("not a string", {"name": "☁ clicks", "value": 4}, 400),
+        ("no cloud in the name", {"name": "clicks", "value": "4"}, 400),
+    ]
+    for label, body, want in refused:
+        status, _body = get(f"/cloud?token={project.token}&client=pageA", json.dumps(body).encode("utf-8"))
+        if status != want:
+            failures.append(f"player: a cloud change with {label} returned {status}, expected {want}")
+    for path in ("/cloud?token=wrong&client=pageA", "/cloud"):
+        status, _body = get(path, json.dumps({"name": "☁ clicks", "value": "5"}).encode("utf-8"))
+        if status != 403:
+            failures.append(f"player: POST {path} returned {status}, expected 403")
+    status, _body = get("/cloud?token=wrong")
+    if status != 403:
+        failures.append(f"player: GET /cloud with a wrong token returned {status}, expected 403")
+    deadline = time.monotonic() + 10
+    while not b["events"] and time.monotonic() < deadline:
+        time.sleep(0.05)
+    late = _cloud_listener(port, project.token, "pageC")
+    while not late["events"] and time.monotonic() < deadline:
+        time.sleep(0.05)
+    project.cloud.close()  # ends every stream
+    for listener in (a, b, late):
+        listener["thread"].join(10)
+    if b["events"] != [change]:
+        failures.append(f"player: the other page got {b['events']}, expected {[change]}")
+    if a["events"]:
+        failures.append(f"player: the page that made the change got it back: {a['events']}")
+    if late["events"] != [change]:
+        failures.append(f"player: a page that came later got {late['events']}, expected {[change]}")
+    if project.cloud.values != {"☁ clicks": "3"}:
+        failures.append(f"player: the cloud holds {project.cloud.values}")
     return failures
 
 
@@ -709,7 +837,9 @@ def compile_player():
             status, _body = get(path)
             if status != 404:
                 failures.append(f"player: {path} returned {status}, expected 404")
+        failures.extend(_check_cloud(project, server.server_port, get))
     finally:
+        project.cloud.close()
         server.shutdown()
         server.server_close()
 

@@ -14,10 +14,13 @@ Declare a variable. Use this when the name on the stage should differ from the P
 
 **show:** `True` puts a monitor on the stage so you can watch the value. `False` hides it. The default is `False`. You can still show it later with `kitty.show_variable`.
 
+**cloud:** `True` makes a cloud variable, shared with everyone playing the project: on scratch.mit.edu, or between the pages of one `kitty run`. It is on the stage for every sprite, it holds a number, and Scratch names it with a cloud, as in `☁ high`. The default is `False`. See [Cloud variables](cloud.md#cloud-variables).
+
 ```python
 score = kitty.variable("Score", 0)
 lives = kitty.variable("lives", 9, show=True)
 points = kitty.variable("points", 0, shared=True)
+high = kitty.variable("high", 0, cloud=True)
 ```
 
 The Python name and the Scratch name can both be used:

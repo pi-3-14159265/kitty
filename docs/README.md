@@ -24,6 +24,7 @@ then compiles a Scratch 3 `.sb3` project.
 - [Names and scope](names-and-scope.md)
 - [Tuples and sets](tuples-and-sets.md)
 - [Text](text.md)
+- [Cloud variables: play together](cloud.md)
 - [Slices, comprehensions, enumerate, and zip](sequences.md)
 
 ## Full reference

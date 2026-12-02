@@ -15,6 +15,7 @@ import argparse
 import io
 import json
 import mimetypes
+import re
 import secrets
 import sys
 import threading
@@ -23,11 +24,60 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 HERE = Path(__file__).resolve().parent
 VENDOR = HERE / "vendor"
 PLAYER = HERE / "player.html"
 _LOG_LIMIT = 64 * 1024
+# What scratch.mit.edu keeps in a cloud variable: a number of up to 256 characters.
+_CLOUD_NUMBER = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_CLOUD_LOG = 500
+
+
+class Cloud:
+    """Cloud variables shared by every page playing the project, as scratch.mit.edu shares them."""
+
+    def __init__(self):
+        self.values = {}
+        self.log = []  # (number, name, value, client) for the latest changes
+        self.number = 0
+        self.changed = threading.Condition()
+        self.closed = False
+
+    def set(self, name, value, client):
+        with self.changed:
+            self.values[name] = value
+            self.number += 1
+            self.log.append((self.number, name, value, client))
+            del self.log[:-_CLOUD_LOG]
+            self.changed.notify_all()
+
+    def since(self, after, timeout):
+        """Wait up to timeout seconds for changes after number `after`.
+
+        Returns (number, changes, snapshot). snapshot is every value, given instead of
+        changes when some changes are no longer in the log.
+        """
+        with self.changed:
+            self.changed.wait_for(lambda: self.number > after or self.closed, timeout)
+            if self.log and self.log[0][0] > after + 1:
+                return self.number, [], dict(self.values)
+            return self.number, [entry for entry in self.log if entry[0] > after], None
+
+    def close(self):
+        with self.changed:
+            self.closed = True
+            self.changed.notify_all()
+
+
+def cloud_problem(name, value):
+    """Why scratch.mit.edu would not keep this cloud change, or None."""
+    if not isinstance(name, str) or not name.startswith("\u2601 ") or len(name) > 128:
+        return "a cloud variable's name starts with a cloud"
+    if not isinstance(value, str) or len(value) > 256 or not _CLOUD_NUMBER.fullmatch(value):
+        return "Scratch's cloud keeps numbers of up to 256 characters"
+    return None
 
 
 class Project:
@@ -48,6 +98,7 @@ class Project:
         # A page opened with ?test=<token> runs the green flag by itself and reports here.
         self.result = None
         self.finished = threading.Event()
+        self.cloud = Cloud()
 
     def load(self):
         """Read the .sb3. Returns True when it is a Scratch project."""
@@ -157,6 +208,8 @@ def _handler(project):
             elif path.startswith("/chunks/"):
                 # scratch-storage asks for its worker next to the page, not next to itself.
                 self._send_vendor(path[1:])
+            elif path == "/cloud":
+                self._stream_cloud()
             elif path == "/favicon.ico":
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
@@ -164,12 +217,18 @@ def _handler(project):
             else:
                 self._error(404)
 
+        def _query(self):
+            _path, _, query = self.path.partition("?")
+            return {key: values[0] for key, values in parse_qs(query).items()}
+
         def do_POST(self):
             # /log: what happens in the project, for --verbose.
             # /result: what a test run ended with, from a page opened with ?test=<token>.
-            path, _, query = self.path.partition("?")
-            allowed = path == "/result" or (path == "/log" and project.verbose)
-            if not allowed or query != f"token={project.token}":
+            # /cloud: a cloud variable a page changed, for every other page.
+            path = self.path.split("?", 1)[0]
+            query = self._query()
+            allowed = path in ("/result", "/cloud") or (path == "/log" and project.verbose)
+            if not allowed or query.get("token") != project.token:
                 self._error(403)
                 return
             size = int(self.headers.get("Content-Length") or 0)
@@ -181,7 +240,17 @@ def _handler(project):
             except (ValueError, UnicodeDecodeError):
                 self._error(400)
                 return
-            if path == "/result":
+            if path == "/cloud":
+                name = body.get("name") if isinstance(body, dict) else None
+                value = body.get("value") if isinstance(body, dict) else None
+                if cloud_problem(name, value):
+                    self._error(400)
+                    return
+                project.cloud.set(name, value, query.get("client", ""))
+                if project.verbose:
+                    player = "".join(char for char in query.get("user", "?")[:30] if char.isprintable())
+                    _say(f"[cloud] {name} = {value} (from {player})")
+            elif path == "/result":
                 project.result = body
                 project.finished.set()
             else:
@@ -190,6 +259,43 @@ def _handler(project):
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _stream_cloud(self):
+            """Send every cloud change made by other pages, as server-sent events, until the page leaves."""
+            query = self._query()
+            if query.get("token") != project.token:
+                self._error(403)
+                return
+            client = query.get("client", "")
+            # Take the values before answering, so a page that has the answer gets every later change.
+            cloud = project.cloud
+            with cloud.changed:
+                after = cloud.number
+                snapshot = dict(cloud.values)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self._note(200, 0)
+            try:
+                for name, value in snapshot.items():
+                    self._cloud_event(name, value)
+                while not cloud.closed:
+                    after, changes, snapshot = cloud.since(after, 15)
+                    if snapshot is not None:
+                        for name, value in snapshot.items():
+                            self._cloud_event(name, value)
+                    elif changes:
+                        for _number, name, value, sender in changes:
+                            if sender != client:
+                                self._cloud_event(name, value)
+                    else:
+                        self.wfile.write(b": still here\n\n")
+            except OSError:
+                pass  # the page closed
+
+        def _cloud_event(self, name, value):
+            self.wfile.write(f"data: {json.dumps({'name': name, 'value': value})}\n\n".encode("utf-8"))
 
         def _send_vendor(self, relative):
             target = (VENDOR / relative).resolve()
@@ -276,6 +382,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
+        project.cloud.close()
         server.shutdown()
         server.server_close()
     return 0

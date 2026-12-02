@@ -126,7 +126,7 @@
   </button>
 </div>
 <div id="message" role="alert"></div>
-<div class="status"><span id="state">Loading the Scratch runtime...</span><span id="built"></span></div>
+<div class="status"><span id="state">Loading the Scratch runtime...</span><span id="built"></span><span id="cloud"></span></div>
 
 <script src="vendor/scratch-vm.js"></script>
 <script src="vendor/scratch-render.js"></script>
@@ -290,6 +290,63 @@
 
   let started = false;
   let version = null;
+  let loading = false;
+
+  // Cloud variables. Every page playing this project shares them through the kitty run
+  // server, the way scratch.mit.edu shares them between players: each tab is a player.
+  const cloudClient = Math.random().toString(36).slice(2, 10);
+  const username = new URLSearchParams(location.search).get("user") || `player${Math.floor(1000 + Math.random() * 9000)}`;
+  const cloudValues = new Map();
+  const cloudNumber = /^-?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i;
+  let cloudToken = "";
+  let cloudSource = null;
+  const cloudProvider = {
+    createVariable() {},
+    renameVariable() {},
+    deleteVariable() {},
+    // The VM lets go of its provider each time a project loads. load() attaches it again.
+    requestCloseConnection() {},
+    updateVariable(name, value) {
+      const text = String(value);
+      if (text.length > 256 || !cloudNumber.test(text)) {
+        console.warn(`${name} was not shared: Scratch's cloud keeps numbers of up to 256 characters, not ${JSON.stringify(text.slice(0, 40))}`);
+        return;
+      }
+      cloudValues.set(name, text);
+      fetch(`cloud?token=${encodeURIComponent(cloudToken)}&client=${cloudClient}&user=${encodeURIComponent(username)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, value: text }),
+      }).catch(() => {});
+    },
+  };
+  function isCloudVariable(name) {
+    const stage = vm.runtime.getTargetForStage();
+    const variable = stage && stage.lookupVariableByNameAndType(name, "");
+    return Boolean(variable && variable.isCloud);
+  }
+  function applyCloud(name, value) {
+    cloudValues.set(name, value);
+    if (version !== null && !loading && isCloudVariable(name)) {
+      vm.postIOData("cloud", { varUpdate: { name, value } });
+    }
+  }
+  function connectCloud() {
+    if (cloudSource || !cloudToken) return;
+    cloudSource = new EventSource(`cloud?token=${encodeURIComponent(cloudToken)}&client=${cloudClient}`);
+    cloudSource.onmessage = event => {
+      const change = JSON.parse(event.data);
+      applyCloud(change.name, change.value);
+    };
+    $("cloud").textContent = `Cloud on, playing as ${username}`;
+  }
+  // Scratch's VM makes cloud variables past the tenth into ordinary ones; scratch.mit.edu
+  // allows 10. The player shares them all. A load resets the limit, so lift it again then.
+  const canAddCloud = () => true;
+  vm.runtime.canAddCloudVariable = canAddCloud;
+  const disposeRuntime = vm.runtime.dispose.bind(vm.runtime);
+  vm.runtime.dispose = () => {
+    disposeRuntime();
+    vm.runtime.canAddCloudVariable = canAddCloud;
+  };
 
   function showMessage(text) {
     message.textContent = text || "";
@@ -476,8 +533,19 @@
       return response.arrayBuffer();
     });
     vm.stopAll();
-    await vm.loadProject(data);
+    loading = true;
+    try {
+      await vm.loadProject(data);
+    } finally {
+      loading = false;
+    }
     version = status.version;
+    vm.postIOData("userData", { username });
+    vm.setCloudProvider(cloudProvider);
+    for (const [name, value] of cloudValues) {
+      if (isCloudVariable(name)) vm.postIOData("cloud", { varUpdate: { name, value } });
+    }
+    if (vm.runtime.hasCloudData()) connectCloud();
     $("built").textContent = `Built ${new Date().toLocaleTimeString()}`;
     state.textContent = status.watch ? `Watching ${status.title} for changes` : "Ready";
     const sprites = vm.runtime.targets.filter(target => target.isOriginal && !target.isStage).length;
@@ -496,6 +564,7 @@
     document.title = `${status.title} - Kitty player`;
     $("title").textContent = status.title;
     if (status.verbose) report.enable(status.token);
+    cloudToken = status.token;
     showMessage(status.error);
     if (status.version !== version && status.ready) {
       try {

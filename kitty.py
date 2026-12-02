@@ -332,6 +332,7 @@ _export("variable", "Declare a Scratch variable.", Signature([
     Parameter("value", Parameter.POSITIONAL_OR_KEYWORD, default=0),
     Parameter("shared", Parameter.KEYWORD_ONLY, default=False),
     Parameter("show", Parameter.KEYWORD_ONLY, default=False),
+    Parameter("cloud", Parameter.KEYWORD_ONLY, default=False),
 ]))
 _export("list", "Declare a Scratch list.", Signature([
     Parameter("name", Parameter.POSITIONAL_OR_KEYWORD),

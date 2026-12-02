@@ -10,8 +10,8 @@ Fishing.sb3 becomes the folder Fishing/:
         Assets/            costumes and backdrops
         Sounds/            sounds
         stage.py           the stage
-        Cat.py             one Kitty Python file per sprite
-        blocksAsText.txt   every script, written out as Scratch blocks
+        Cat.py             one Kitty Python file per                       sprite
+        blocksAsText.txt   every script, written out as                    Scratch blocks
 
 Build it again with `kitty build Fishing/`. Blocks Kitty has no Python for
 are kept as comments, and the command warns about each one.
@@ -26,7 +26,7 @@ import re
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from comp import _bitmap_info, _svg_center
+from comp import _bitmap_info, _cloud_value_ok, _svg_center
 from kitty import BLOCKS
 
 
@@ -1288,12 +1288,16 @@ class _TargetWriter:
     def _declaration_lines(self):
         lines = []
         for item in self.used_stage_vars.values():
-            lines.append(f"{item.py} = kitty.variable({_py_str(item.display)}, {_value_literal(item.value)}, shared=True)")
-        for item in self.vars.values():
             if item.cloud:
-                self._warn(f"the cloud variable {item.scratch!r} is a plain variable in Kitty")
+                lines.append(self._cloud_line(item, ""))
+            else:
+                lines.append(f"{item.py} = kitty.variable({_py_str(item.display)}, {_value_literal(item.value)}, shared=True)")
+        for item in self.vars.values():
             extra = ", show=True" if item.show else ""
-            if item.py == item.display and not extra:
+            if item.cloud and self.is_stage:
+                # Scratch makes only the stage's variables cloud variables, and ignores the mark on a sprite's.
+                lines.append(self._cloud_line(item, extra))
+            elif item.py == item.display and not extra:
                 lines.append(f"{item.py} = {_value_literal(item.value)}")
             else:
                 lines.append(f"{item.py} = kitty.variable({_py_str(item.display)}, {_value_literal(item.value)}{extra})")
@@ -1303,6 +1307,17 @@ class _TargetWriter:
             extra = ", show=True" if item.show else ""
             lines.append(f"{item.py} = kitty.list({_py_str(item.display)}, {self._items(item)}, scratch=True{extra})")
         return lines
+
+    def _cloud_line(self, item, extra):
+        """Declare a stage cloud variable. The stage and each sprite that uses it say cloud=True."""
+        value = item.value
+        if not _cloud_value_ok(value):
+            if self.is_stage:
+                self._warn(f"the cloud variable {item.scratch!r} was {value!r}. Scratch's cloud keeps numbers only, so it starts at 0")
+            value = 0
+        # kitty.variable puts the cloud back in front of the name.
+        name = item.display.removeprefix("☁ ")
+        return f"{item.py} = kitty.variable({_py_str(name)}, {_value_literal(value)}, cloud=True{extra})"
 
     def _items(self, item):
         values = item.value if isinstance(item.value, list) else []
