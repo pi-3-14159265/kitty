@@ -398,7 +398,7 @@ def _cloud_mismatch(scratch, cloud_here):
     return f"variable {name!r} is a cloud variable {where}. Give it cloud=True in both files, or in neither"
 
 
-def comp(scripts, output=None, warnings=None):
+def comp(scripts, output=None, warnings=None, *, lean=False, recursion=False, pause=False):
     """Compile one or more kitty Python scripts into an .sb3 file.
 
     scripts: a path, or a list of paths. A directory adds every .py file in it.
