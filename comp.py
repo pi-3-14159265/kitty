@@ -381,6 +381,86 @@ _OF_PROPERTIES = {
 }
 
 
+# Python's conversions. Scratch values have no type, so these also tell + whether to add or to join.
+_CONVERSIONS = {"int", "float", "str", "chr"}
+# Blocks whose answer is already a whole number, and blocks whose answer is always a number.
+_WHOLE_BLOCKS = {"operator_round", "operator_length", "data_lengthoflist", "data_itemnumoflist"}
+_NUMBER_BLOCKS = _WHOLE_BLOCKS | {
+    "operator_add", "operator_subtract", "operator_multiply", "operator_divide", "operator_mod", "operator_mathop",
+}
+# chr(n) is letter (n - 8) of this text. It starts at 9, the tab: Scratch deletes character 8, the
+# backspace, from a project when it opens it, and every letter after it would move down by one.
+_CHR_FIRST = 9
+_CHR_TABLE = "".join(chr(code) for code in range(_CHR_FIRST, 256))
+
+
+def _convert_constant(name, values):
+    """int, float, str, or chr of values known while compiling, as Python works it out. Raises ValueError."""
+    if not values:
+        if name == "chr":
+            raise ValueError("chr takes one number")
+        return {"int": 0, "float": 0, "str": ""}[name]
+    value = values[0]
+    if len(values) > (2 if name == "int" else 1):
+        raise ValueError(f"{name} takes one value")
+    if name == "str":
+        return str(value) if isinstance(value, bool) else _as_text(value)
+    if name == "chr" and isinstance(value, float) and value.is_integer():
+        value = int(value)
+    try:
+        result = {"int": int, "float": float, "chr": chr}[name](value, *values[1:])
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name}({', '.join(repr(item) for item in values)}) does not work in Python: {exc}") from None
+    if name == "float" and _math.isnan(result):
+        raise ValueError("Scratch has no nan. It reads one as 0")
+    if name == "chr" and 0xD800 <= ord(result) <= 0xDFFF:
+        raise ValueError(f"chr({value}) is half of a character")
+    return result
+
+
+class _FoldConversions(ast.NodeTransformer):
+    """Work out int("5"), float("inf"), str(3), and chr(65), so they can start a variable or fill a menu.
+
+    A name the file defines for itself is left alone. So is a conversion Python refuses: the
+    compiler reports it when it gets there, and never does inside an @ignore function.
+    """
+
+    def __init__(self, tree):
+        taken = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                taken.add(node.name)
+            elif isinstance(node, ast.arg):
+                taken.add(node.arg)
+            elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                taken.add(node.id)
+            elif isinstance(node, ast.alias):
+                taken.add(node.asname or node.name)
+        self.names = _CONVERSIONS - taken
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if not isinstance(node.func, ast.Name) or node.func.id not in self.names or node.keywords:
+            return node
+        try:
+            values = [_constant(arg) for arg in node.args]
+            if any(not isinstance(value, (bool, int, float, str)) for value in values):
+                return node
+            result = _convert_constant(node.func.id, values)
+        except ValueError:
+            return node
+        return ast.copy_location(ast.Constant(value=result), node)
+
+
+def _parse(path):
+    source = path.read_text(encoding="utf-8-sig")
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError as exc:
+        raise CompileError(f"{path}:{exc.lineno}: {exc.msg}") from exc
+    return _FoldConversions(tree).visit(tree)
+
+
 # What Scratch's cloud keeps: a number, or text that is one, of up to 256 characters.
 _CLOUD_NUMBER = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
@@ -518,12 +598,7 @@ def _default_output(paths):
 
 def _compile_file(path, project, body=None):
     if body is None:
-        source = path.read_text(encoding="utf-8-sig")
-        try:
-            tree = ast.parse(source, filename=str(path))
-        except SyntaxError as exc:
-            raise CompileError(f"{path}:{exc.lineno}: {exc.msg}") from exc
-        body = tree.body
+        body = _parse(path).body
     sprite_functions = []
     loose = []
     for stmt in body:
@@ -556,11 +631,7 @@ def _load_program(paths, warnings=None):
     parsed = []
     class_nodes = {}
     for path in paths:
-        source = path.read_text(encoding="utf-8-sig")
-        try:
-            tree = ast.parse(source, filename=str(path))
-        except SyntaxError as exc:
-            raise CompileError(f"{path}:{exc.lineno}: {exc.msg}") from exc
+        tree = _parse(path)
         parsed.append((path, tree))
         for stmt in tree.body:
             if isinstance(stmt, ast.ClassDef):
@@ -620,9 +691,7 @@ def _program_instances(classes, units):
     instances = []
     used = set()
     for path, _loose, _has_class in units:
-        source = path.read_text(encoding="utf-8-sig")
-        tree = ast.parse(source, filename=str(path))
-        for stmt in tree.body:
+        for stmt in _parse(path).body:
             inst = _instance_assign(stmt, classes, path)
             if inst is None:
                 continue
@@ -1127,6 +1196,7 @@ class Target:
         self.return_proc = None
         self.needs_done = False
         self.done_name = None
+        self.chr_table = None
         self._temps = 0
         self._flow = 0
         self._iter = 0
@@ -4192,6 +4262,9 @@ class Target:
         if not isinstance(symbol, Var):
             self._error(stmt, f"{py_name} is not a variable")
         value = self._compile_expr(stmt.value)
+        current = Value("var", symbol)
+        if _either_text(current, value):
+            return self._store_value(symbol, self._combine(stmt.op, current, value, stmt), stmt)
         if isinstance(stmt.op, (ast.Add, ast.Sub)) and not getattr(symbol, "frame", None):
             if isinstance(stmt.op, ast.Sub):
                 value = self._negate_number(value, stmt)
@@ -4333,6 +4406,8 @@ class Target:
         if builtin == "round":
             spec = BLOCKS["round"]
             return self._value_from_spec(spec, call)
+        if builtin in _CONVERSIONS:
+            return self._compile_conversion(builtin, call)
         if _is_super_call(call) and call.func.attr != "__init__":
             return self._compile_super_value(call)
         proc = self._proc_from_call(call)
@@ -4372,6 +4447,89 @@ class Target:
         if text is not None:
             return text
         self._error(call, "unknown Scratch value")
+
+    def _compile_conversion(self, name, call):
+        if call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+            self._error(call, f"{name} takes one value, with no name in front of it")
+        values = [self._compile_expr(arg) for arg in call.args]
+        for value in values:
+            if value.kind in {"list", "dict", "star", "kw"}:
+                hint = '. Join a list with ", ".join(items)' if name == "str" else ""
+                self._error(call, f"{name} takes one number or text, not a list or dictionary{hint}")
+        if all(value.kind == "lit" for value in values):
+            try:
+                return Value("lit", _convert_constant(name, [value.data for value in values]))
+            except ValueError as exc:
+                self._error(call, str(exc))
+        if len(values) != 1:
+            base = '. A base needs text in quotes, as in int("ff", 16)' if name == "int" else ""
+            self._error(call, f"{name} takes one value{base}")
+        value = values[0]
+        if name == "int":
+            return self._to_whole(value, call)
+        if name == "float":
+            return self._to_number(value, call)
+        if name == "str":
+            return self._as_text_value(self._to_text(value, call), name)
+        index = self._combine_numbers(ast.Sub(), value, Value("lit", _CHR_FIRST - 1), call)
+        return self._as_text_value(self._letter_at(Value("var", self._chr_letters(call)), index, call), name)
+
+    def _as_text_value(self, value, name):
+        """The same value, known to be text, so + joins it. name is the call to blame for other math."""
+        result = Value(value.kind, value.data)
+        result.text = True
+        result.converted = name
+        return result
+
+    def _to_text(self, value, node):
+        if not value.boolean:
+            return value  # Scratch reads any number as text by itself
+        if not self.hoist_stack:
+            self._error(node, "use str of a condition inside a script")
+        temp = self._hidden_var(node, "")
+        yes = [self._store_value(temp, Value("lit", "True"), node)]
+        no = [self._store_value(temp, Value("lit", "False"), node)]
+        self._hoist([self._if_else(value, yes, no, node)])
+        return Value("var", temp)
+
+    def _to_number(self, value, node):
+        if value.kind == "block" and self.blocks[value.data]["opcode"] in _NUMBER_BLOCKS:
+            return value
+        return self._binary("operator_add", "number", "NUM1", value, "NUM2", Value("lit", 0), False, node)
+
+    def _to_whole(self, value, node):
+        """Cut the part after the decimal point off, toward zero. Scratch only rounds down, up, or to the nearest."""
+        if value.boolean:
+            return self._to_number(value, node)
+        if value.kind == "block":
+            block = self.blocks[value.data]
+            rounded = block["opcode"] == "operator_mathop" and block["fields"]["OPERATOR"][0] in {"floor", "ceiling"}
+            if rounded or block["opcode"] in _WHOLE_BLOCKS:
+                return value
+            # The value is read three times, and pick random gives a new one each time.
+            if not self.hoist_stack:
+                self._error(node, "use int inside a script")
+            temp = self._hidden_var(node)
+            self._hoist([self._store_value(temp, value, node)])
+            value = Value("var", temp)
+        # Rounding down is right, except for a negative number with a fraction, which needs 1 back.
+        down = self._compile_math("floor", value, node)
+        negative = self._binary("operator_lt", "text", "OPERAND1", value, "OPERAND2", Value("lit", 0), True, node)
+        fraction = self._binary("operator_mod", "number", "NUM1", value, "NUM2", Value("lit", 1), False, node)
+        partial = self._binary("operator_gt", "text", "OPERAND1", fraction, "OPERAND2", Value("lit", 0), True, node)
+        back = self._boolean_pair("operator_and", negative, partial, node)
+        return self._binary("operator_add", "number", "NUM1", down, "NUM2", back, False, node)
+
+    def _chr_letters(self, node):
+        """The sprite's own variable that holds every letter chr can give while the project runs."""
+        if self.chr_table is None:
+            held = self.frame_arg
+            self.frame_arg = None  # one for the sprite, not one for each call of a custom block
+            try:
+                self.chr_table = self._bind_var(None, ".chr", _CHR_TABLE, False, False, node, keep_local=True)
+            finally:
+                self.frame_arg = held
+        return self.chr_table
 
     def _compile_length(self, node, owner):
         if isinstance(node, ast.Name):
@@ -4422,6 +4580,18 @@ class Target:
         if isinstance(func, ast.Name) and func.id in self.math_names:
             return self.math_names[func.id]
         return None
+
+    def _combine(self, op, left, right, node):
+        """+ joins when Kitty can see that either side is text. Everything else is math."""
+        if isinstance(op, ast.Add) and _either_text(left, right):
+            if left.kind == "lit" and right.kind == "lit":
+                return Value("lit", f"{_as_text(left.data)}{_as_text(right.data)}")
+            return self._join_values(left, right, node)
+        for value in (left, right):
+            name = getattr(value, "converted", None)
+            if name:
+                self._error(node, f"{name}(...) is text. Text works with + only. Use int(...) or float(...) to do math with it")
+        return self._combine_numbers(op, left, right, node)
 
     def _combine_numbers(self, op, left, right, node):
         if left.kind == "lit" and right.kind == "lit" and _is_number(left.data) and _is_number(right.data):
@@ -4727,13 +4897,7 @@ class Target:
     def _compile_binop(self, node):
         left = self._compile_expr(node.left)
         right = self._compile_expr(node.right)
-        if isinstance(node.op, ast.Add) and _either_text(left, right):
-            if left.kind == "lit" and right.kind == "lit":
-                return Value("lit", f"{_as_text(left.data)}{_as_text(right.data)}")
-            joined = self._binary("operator_join", "text", "STRING1", left, "STRING2", right, False, node)
-            joined.text = True
-            return joined
-        return self._combine_numbers(node.op, left, right, node)
+        return self._combine(node.op, left, right, node)
 
     def _compile_boolop(self, node):
         opcode = "operator_and" if isinstance(node.op, ast.And) else "operator_or"
@@ -4851,7 +5015,7 @@ class Target:
         heads, index = self._reusable_number(index, stmt)
         current = self._item_value(container.data, index, stmt)
         value = self._compile_expr(stmt.value)
-        total = self._combine_numbers(stmt.op, current, value, stmt)
+        total = self._combine(stmt.op, current, value, stmt)
         heads.append(self._replace_item(container.data, index, total, stmt))
         return heads
 
@@ -5653,7 +5817,7 @@ class Target:
         heads, key = self._pin_value(key, stmt)
         current = self._item_value(mapping.values, self._item_number(mapping.keys, key, stmt), stmt)
         value = self._compile_expr(stmt.value)
-        total = self._combine_numbers(stmt.op, current, value, stmt)
+        total = self._combine(stmt.op, current, value, stmt)
         heads.extend(self._dict_upsert_values(mapping, key, total, stmt))
         return heads
 
@@ -5728,6 +5892,8 @@ class Target:
 
     def _builtin_name(self, func):
         if isinstance(func, ast.Name) and func.id in {"len", "abs", "round"} and func.id not in self.symbols:
+            return func.id
+        if isinstance(func, ast.Name) and func.id in _CONVERSIONS and self._lookup(func.id) is None:
             return func.id
         return None
 
@@ -7781,6 +7947,8 @@ def _scratch_literal(value):
         return value
     if _is_number(value):
         number = float(value)
+        if _math.isinf(number):
+            return _format_number(number)  # project.json has no infinity. Scratch reads this text as one.
         if number.is_integer():
             return int(number)
         return number

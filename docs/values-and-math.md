@@ -16,7 +16,7 @@ score %= 2
 
 `+=` and `-=` are Scratch's change block. `*=`, `/=`, `//=`, and `%=` set the variable to that result. `//` is floor of the division.
 
-`+`, `-`, `*`, `/`, `//`, and `%` are the operator blocks. `+` on text joins text. There is no number block named `kitty.add`. `kitty.add` adds an item to a list.
+`+`, `-`, `*`, `/`, `//`, and `%` are the operator blocks. `+` on text joins text, when Kitty can see that it is text: see [Add or join](#add-or-join). There is no number block named `kitty.add`. `kitty.add` adds an item to a list.
 
 ```python
 kitty.say(score // 2)
@@ -60,3 +60,74 @@ kitty.say(round(1.6))
 | `round` | round |
 
 `kitty.sin(90)` is sine of 90 degrees. `math.sin(math.pi / 2)` is the same result, measured in radians. `len` reads the length of a list, a dictionary, or text.
+
+### Convert values: int, float, str, and chr
+
+These are Python's own functions. There is nothing to import, and no `kitty.` in front.
+
+```python
+import kitty
+
+
+@kitty.green_flag
+def birthday():
+    kitty.ask("How old are you?")
+    age = int(kitty.answer())
+    kitty.say("Next year you will be " + str(age + 1))
+```
+
+| Python | What it gives | Example |
+| --- | --- | --- |
+| `int(value)` | A whole number. The part after the decimal point is cut off, toward zero | `int(3.7)` is `3`, `int(-3.7)` is `-3` |
+| `float(value)` | A number, with its decimals | `float("2.50")` is `2.5` |
+| `str(value)` | Text | `str(5) + str(6)` is `"56"` |
+| `chr(code)` | The character with that Unicode number | `chr(65)` is `"A"` |
+
+`round(n)` goes to the nearest whole number, and `math.floor(n)` always goes down. `int(n)` does neither: it goes toward zero.
+
+`int("ff", 16)` reads text in another base. Both values must be written in the code.
+
+`float("inf")` is bigger than every number, and `float("-inf")` is smaller, which is a good start for a best score:
+
+```python
+best = float("inf")
+```
+
+#### Letters from numbers
+
+`chr` counts through the alphabet from 65 for `A`, 97 for `a`, and 48 for `0`:
+
+```python
+@kitty.green_flag
+def alphabet():
+    for i in range(26):
+        kitty.say(chr(65 + i))
+        kitty.wait(0.2)
+```
+
+With a number written in the code, as in `chr(9731)` or `chr(128512)`, every character works. With a number worked out while the project runs, `chr` knows 9 to 255: English letters, digits, punctuation, and most accented letters of Western Europe. Any other number gives empty text. Scratch has no block for this, so Kitty keeps those letters in a variable named `.chr` on the sprite.
+
+#### Add or join
+
+Scratch does not mark a value as a number or as text, so Kitty decides from your code whether `+` adds or joins. It joins when either side is text in quotes, an f-string, `str(...)`, `chr(...)`, or another join. Everything else is added, and that includes a variable that holds text:
+
+```python
+first = "Ada"
+last = "Lovelace"
+kitty.say(first + last)            # 0: Kitty sees two variables, and adds them
+kitty.say(str(first) + last)       # AdaLovelace
+kitty.say(first + " " + last)      # Ada Lovelace
+```
+
+`+=` follows the same rule, so `text += str(n)` and `text += "!"` add to the end of the text.
+
+`-`, `*`, and `/` do not work on `str(...)` or `chr(...)`. Kitty stops with an error, also for `str(n) * 3`, which repeats text in Python.
+
+#### What differs from Python
+
+- Text that is not a number gives `0` while the project runs, as everywhere in Scratch. Python would stop with an error. `int("abc")` written in the code is a compile error.
+- `int` of text with a decimal point works while the project runs: `int(kitty.answer())` is `3` for the answer `3.7`.
+- Scratch has one kind of number, so `str(5.0)` is `5`, not `5.0`.
+- `str` of a condition is `True` or `False`, as in Python. Saying the condition itself shows `true` or `false`.
+- `float("nan")` is a compile error, because Scratch reads it as 0.
+- A list or dictionary cannot be converted. Use `", ".join(items)` for a list.

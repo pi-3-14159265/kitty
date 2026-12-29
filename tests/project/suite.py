@@ -232,6 +232,75 @@ def run_text():
     expect("kitty letter", kitty.letter(2, word) == "e")
 
 
+def digits(n):
+    text = ""
+    for i in range(n):
+        text += str(i)
+    return text
+
+
+def spell(n):
+    if n < 1:
+        return ""
+    letter = chr(64 + n)
+    rest = spell(n - 1)
+    return str(rest) + letter
+
+
+def run_conversions():
+    global area
+    area = "convert"
+    n = 7
+    expect("int down", int(n / 2) == 3)
+    expect("int toward zero", int(0 - n / 2) == -3)
+    expect("int small", int(0 - n / 10) == 0)
+    expect("int whole", int(0 - n) == -7)
+    typed = " 42 "
+    expect("int text", int(typed) + 1 == 43)
+    expect("int adds", int("4") + int(typed) == 46)
+    expect("int bool", int(n > 3) + int(n > 9) == 1)
+    price = "2.50"
+    expect("float text", float(price) + 1 == 3.5)
+    expect("float adds", float(price) + float(price) == 5)
+    best = float("inf")
+    expect("float inf", n < best and 0 - best < n)
+    expect("str joins", str(n) + str(n) == "77")
+    expect("str number", "n" + str(n + 1) == "n8")
+    expect("str len", len(str(12345)) == 5)
+    expect("str letter", str(n * 6)[1] == "2")
+    expect("str reverse", str(n * 60)[::-1] == "024")
+    expect("str true", str(n > 3) == "True")
+    expect("str false", str(n > 9) == "False")
+    expect("chr", chr(n + 58) + chr(n + 59) == "AB")
+    expect("chr space", len(chr(n + 25)) == 1)
+    expect("chr accent", chr(n + 226) == "\u00e9")
+    expect("chr outside", len(chr(n + 400)) == 0)
+    expect("chr emoji", len(chr(128512)) == 2)
+    text = ""
+    text += str(n)
+    text += "-"
+    text += chr(n + 41)
+    expect("text aug", text == "7-0")
+    row = ["a", "b"]
+    row[0] += str(n)
+    expect("item aug", row[0] == "a7")
+    ages = {"ada": "1"}
+    ages["ada"] += str(n)
+    expect("key aug", ages["ada"] == "17")
+    expect("aug in block", digits(4) == "0123")
+    expect("recursion", spell(4) == "ABCD")
+    steps = 0
+    while int(steps / 4) < 2:
+        steps += 1
+    expect("loop test", steps == 8)
+    wrong = 0
+    for i in range(50):
+        pick = int(kitty.random(-1.5, 1.5))
+        if pick < -1 or pick > 1 or pick % 1 != 0:
+            wrong += 1
+    expect("one random", wrong == 0)
+
+
 def run_lists():
     global area
     area = "lists"
@@ -770,6 +839,7 @@ failed_tests.clear()
 run_values()
 run_loops()
 run_text()
+run_conversions()
 run_lists()
 run_module_list()
 run_list_calls()

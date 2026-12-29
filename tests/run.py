@@ -154,6 +154,14 @@ REJECTS = [
         "unknown Scratch block",
         "import kitty\nkitty.not_a_block()\n",
     ),
+    ("int text", "invalid literal", "n = int('abc')\n"),
+    ("int base", "A base needs text in quotes", "word = 'ff'\nn = 0\nn += int(word, 16)\n"),
+    ("int list", "not a list", "items = [1, 2]\nn = 0\nn += int(items)\n"),
+    ("str list", "Join a list", "items = [1, 2]\nn = 0\nn += str(items)\n"),
+    ("str math", "is text. Text works with + only", "n = 5\nn = str(n) * 3\n"),
+    ("float nan", "no nan", "n = float('nan')\n"),
+    ("chr text", "chr('a') does not work in Python", "n = chr('a')\n"),
+    ("chr range", "not in range", "n = chr(1114112)\n"),
 ]
 
 
@@ -617,6 +625,65 @@ LANGUAGE_CASES = [
     ),
     ("cloud text", {"stage.py": "import kitty\nname = kitty.variable('name', 'Ada', cloud=True)\n"}, "Scratch's cloud keeps numbers only"),
 ]
+
+
+def _constant_vars(sb3):
+    """Every variable and list the script named, with how it starts."""
+    found = {}
+    for target in _project_json(sb3)["targets"]:
+        for name, value, *_cloud in [*target["variables"].values(), *target["lists"].values()]:
+            found[name] = value
+    return found
+
+
+def compile_conversions():
+    """int, float, str, and chr of a constant start a variable, and chr has the letters it needs."""
+    failures = []
+    if TMP.exists():
+        shutil.rmtree(TMP)
+    TMP.mkdir()
+    try:
+        script = TMP / "cat.py"
+        script.write_text(
+            "import kitty\na = int('5')\nb = int(-3.7)\nc = int('ff', 16)\nd = float('2.50')\ne = float('-inf')\n"
+            "f = str(5)\ng = str(True)\nh = chr(65)\ni = chr(128512)\nj = int(float('3.7'))\nk = int()\nl = str()\n"
+            "m = kitty.variable('M', int('8'))\n\n@kitty.green_flag\ndef go():\n    kitty.say(chr(a + 60))\n",
+            encoding="utf-8",
+        )
+        found = _constant_vars(comp(script, TMP / "out.sb3"))
+        want = {"a": 5, "b": -3, "c": 255, "d": 2.5, "e": "-Infinity", "f": "5", "g": "True", "h": "A",
+                "i": "\U0001f600", "j": 3, "k": 0, "l": "", "M": 8}
+        for name, value in want.items():
+            if found.get(name) != value:
+                failures.append(f"convert: {name} starts at {found.get(name)!r}, expected {value!r}")
+        # Scratch deletes character 8 from a project, which would move every later letter down by one.
+        letters = found.get(".chr", "")
+        if letters != "".join(chr(code) for code in range(9, 256)):
+            failures.append(f"convert: the letters of chr are {letters!r}")
+
+        # A function with one of these names is the one that runs, and @ignore code is not looked at.
+        script.write_text(
+            "import kitty\nn = 0\n\ndef chr(code):\n    return code + 1\n\n@ignore\ndef python_only():\n    return int('abc')\n\n"
+            "@kitty.green_flag\ndef go():\n    global n\n    n = chr(4)\n",
+            encoding="utf-8",
+        )
+        if ".chr" in _constant_vars(comp(script, TMP / "own.sb3")):
+            failures.append("convert: chr did not call the file's own function")
+
+        # The stage and a sprite can both use them.
+        folder = TMP / "both"
+        folder.mkdir()
+        source = "import kitty\n\n@kitty.green_flag\ndef go():\n    kitty.say(chr(int(kitty.timer() * 2)) + str(kitty.timer() > 3))\n"
+        (folder / "stage.py").write_text(source.replace("kitty.say(", "kitty.broadcast('x')\n    kitty.wait_until('a' == "), encoding="utf-8")
+        (folder / "cat.py").write_text(source, encoding="utf-8")
+        both = {target["name"]: [item[0] for item in target["variables"].values()] for target in _project_json(comp(folder, TMP / "both.sb3"))["targets"]}
+        if any(names.count(".chr") != 1 for names in both.values()):
+            failures.append(f"convert: the stage and the sprite have {both}")
+    except CompileError as exc:
+        failures.append(f"convert: {exc}")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    return failures
 
 
 def compile_language():
@@ -1144,6 +1211,7 @@ def main():
     problems.extend(compile_loop_tests())
     problems.extend(compile_images())
     problems.extend(compile_language())
+    problems.extend(compile_conversions())
     problems.extend(compile_lean())
     problems.extend(compile_decomp())
     problems.extend(compile_player())

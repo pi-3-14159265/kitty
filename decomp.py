@@ -824,7 +824,7 @@ _OR, _AND, _NOT, _CMP, _ADD, _MUL, _UNARY, _ATOM = range(1, 9)
 # Names the decompiled code uses itself, or Python keywords.
 _RESERVED = set(keyword.kwlist) | {
     "kitty", "math", "self", "super", "len", "abs", "round", "range", "list", "tuple", "set", "dict",
-    "str", "int", "float", "bool", "print", "enumerate", "zip", "ignore", "Exception", "_",
+    "str", "int", "float", "chr", "bool", "print", "enumerate", "zip", "ignore", "Exception", "_",
 }
 # Kitty skips these file names in a folder build, or gives them a meaning.
 _RESERVED_FILES = {"stage", "kitty", "comp", "decomp", "cli"}

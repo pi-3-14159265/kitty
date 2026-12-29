@@ -59,6 +59,7 @@ kitty.say(double(4))
 | `if` / `elif` / `else` | Conditional execution |
 | `def name(...):` | Named function or custom block |
 | `return value` | Return a number or text value |
+| `int(x)`, `float(x)`, `str(x)`, `chr(x)` | Convert between numbers and text |
 
 | Kitty API | Scratch operation |
 | --- | --- |

@@ -58,6 +58,16 @@ operations that Python does not define.
 Scratch list item blocks use 1 as the first item. Kitty Python indexes start
 at `0`. To read the first Kitty list item, use `items[0]`.
 
+## Numbers and text
+
+| Scratch | Kitty |
+| --- | --- |
+| join [apple] [banana] | `"apple" + "banana"` |
+| round (3.7) | `round(3.7)` |
+| No single block | `int(3.7)`, `float("2.5")`, `str(5)`, `chr(65)` |
+
+See [Convert values](values-and-math.md#convert-values-int-float-str-and-chr).
+
 ## Important differences
 
 - Python text must be in quotes: `"Hello"`.

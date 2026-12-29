@@ -35,6 +35,9 @@ These are not ordinary Python objects:
 - Sets keep unique values.
 - Tuples cannot be changed in place.
 - Slice assignment is not supported.
+- `+` between two variables adds them, even when they hold text. Write `str(first) + last` to join. See [Add or join](values-and-math.md#add-or-join).
+- `int` and `float` give 0 for text that is not a number, instead of an error.
+- `chr` of a number worked out while the project runs knows 9 to 255.
 
 ## Files and output
 

@@ -63,10 +63,11 @@ kitty.say(kitty.answer())
 
 ### kitty.answer
 
-The text from the last `ask`.
+The text from the last `ask`. Use `int` or `float` when it is a number. See [Convert values](values-and-math.md#convert-values-int-float-str-and-chr).
 
 ```python
 kitty.say(kitty.answer())
+age = int(kitty.answer())
 ```
 
 ### kitty.key_pressed

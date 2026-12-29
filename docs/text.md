@@ -21,3 +21,5 @@ kitty.say(f"n={score}")
 ```
 
 `lower`, `lstrip`, and `rstrip` are there too. `strip` removes spaces. `find` returns -1 when the text is missing. An f-string joins the pieces. A format spec such as `f"{n:.2f}"` is not supported.
+
+`str(n)` turns a number into text, so `str(n)[0]` is its first digit and `len(str(n))` is how many there are. `chr(65)` is `"A"`. `text += str(n)` adds to the end of a text. See [Convert values](values-and-math.md#convert-values-int-float-str-and-chr), and [Add or join](values-and-math.md#add-or-join) for when `+` joins two variables.
