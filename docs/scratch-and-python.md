@@ -79,4 +79,5 @@ See [Convert values](values-and-math.md#convert-values-int-float-str-and-chr).
 - Kitty is a Scratch compiler. It does not run ordinary Python libraries or
   local files when the `.sb3` is opened.
 - `--lean` changes the Scratch blocks behind a custom block. The Python you
-  write stays the same. See [Lean builds](lean.md).
+  write stays the same. See [Lean builds](lean.md). `--fast` does the same to
+  make the project faster. See [Fast builds](fast.md).

@@ -123,6 +123,14 @@ wait. See [Lean builds](lean.md).
   second call can overwrite the first. The build with no `--lean` keeps a
   private copy for every call.
 
+`--fast` includes `--lean --recursion --pause`, so the last point is true for
+it too. See [Fast builds](fast.md) for what it changes and how fast Scratch can
+go.
+
+Both sides of `and` and `or` always run. Python skips the right side when the
+left side settles the answer. This matters only when the right side calls a
+function that changes something. Write a second `if` for that.
+
 Additional function limits:
 
 - `*args` supports at most 8 extra positional values.

@@ -58,6 +58,8 @@ def main(argv=None):
                        help="with --lean, allow custom blocks that call themselves")
     build.add_argument("--pause", action="store_true",
                        help="with --lean, allow custom blocks that wait")
+    build.add_argument("--fast", "-fast", action="store_true",
+                       help="rewrite the script to run fewer blocks (includes --lean --recursion --pause)")
 
     run = subparsers.add_parser("run", help="play an .sb3 file in your browser")
     run.add_argument("source", help="the .sb3 file to play")
@@ -96,6 +98,8 @@ def main(argv=None):
             forwarded.append("--recursion")
         if args.pause:
             forwarded.append("--pause")
+        if args.fast:
+            forwarded.append("--fast")
         if args.output:
             forwarded.extend(["--output", args.output])
         return build_main([*forwarded, *args.scripts])

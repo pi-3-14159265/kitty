@@ -12,6 +12,8 @@ kitty build game/ --lean -o game.sb3
 kitty build game/ --lean --recursion --pause -o game.sb3
 ```
 
+For speed, use [`--fast`](fast.md). It includes all three flags.
+
 Use the second command for a full game. Waiting blocks and blocks that call
 themselves keep a private copy of their variables. Every other custom block
 becomes one short procedure.
@@ -25,6 +27,7 @@ becomes one short procedure.
 | `kitty build game/ --lean --recursion` | Blocks that call themselves keep a private copy. A block that waits is still an error. |
 | `kitty build game/ --lean --pause` | Blocks that wait keep a private copy. A block that calls itself is still an error. |
 | `kitty build game/ --lean --recursion --pause` | The build to ship. Waiting and recursive blocks keep a private copy. Everything else is one procedure. |
+| `kitty build game/ --fast` | The fastest build. It is the build above, rewritten to run fewer blocks. See [Fast builds](fast.md). |
 
 `--recursion` and `--pause` belong with `--lean`. On their own, Kitty stops:
 

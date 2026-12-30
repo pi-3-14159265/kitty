@@ -41,7 +41,7 @@ items.clear()
 
 `len(items)` is the length. `"worm" in items` searches the list.
 
-`items = []` or a list of numbers and text declares the list. `kitty.list` is the same declaration when you want a Scratch name, a monitor, or a shared list.
+`items = []` or a list of numbers and text declares the list. `items = [0] * 64` is 64 zeros, and `grid = [[0] * 8 for _ in range(6)]` is 6 rows of 8 zeros. A name works as the size when it is set to a number above that line, as in `SIZE = 64` and `[0] * SIZE`. `kitty.list` is the same declaration when you want a Scratch name, a monitor, or a shared list.
 
 ### Two names, one list
 

@@ -24,6 +24,12 @@ box = [1, 2]
 got_message = 0
 clones = kitty.variable("clones", 0, shared=True)
 polls = 0
+SIZE = 8
+WIDE = 4
+memory = [0] * SIZE
+screen = [[0] * WIDE for _ in range(3)]
+spot = 0
+acc = 0
 
 
 def expect(name, ok: bool):
@@ -120,6 +126,33 @@ def ready():
     return polls > 2
 
 
+def climb(top):
+    n = 0
+    total = 0
+    while True:
+        n += 1
+        if n == top:
+            break
+        total += n
+    expect("break middle", n == 6)
+    expect("break total", total == 15)
+    while True:
+        if n < 3:
+            break
+        n -= 2
+    expect("break first", n == 2)
+    total = 0
+    for i in range(10):
+        if i % 2 == 0:
+            total += 1
+            if i == 6:
+                break
+            continue
+        total += 10
+    expect("both jumps", total == 34)
+    expect("break keeps i", i == 6)
+
+
 def run_loops():
     global area, polls
     area = "loops"
@@ -200,6 +233,7 @@ def run_loops():
     # The time limit stops a regression from hanging; a slow build may need several seconds.
     kitty.wait_until(ready() or kitty.timer() > start + 10)
     expect("wait call", polls == 3)
+    climb(6)
 
 
 def run_text():
@@ -473,6 +507,131 @@ def run_grids():
     expect("space", space[1][0][1] == 6)
     expect("space comma", space[1, 0, 1] == 6)
     expect("space len", len(space[0][0]) == 2)
+
+
+def fetch():
+    global spot
+    value = memory[spot % SIZE]
+    spot += 1
+    return value
+
+
+def push(value):
+    global spot
+    spot -= 1
+    memory[spot] = value
+    return spot
+
+
+def step(op):
+    global acc
+    if op == 1:
+        acc += fetch()
+    elif op == 2:
+        acc -= fetch()
+    elif op == 5:
+        acc = acc * 2
+    elif op == 9:
+        acc = acc % 7
+    elif op == 16:
+        memory[fetch() % SIZE] = acc
+    elif op == 17:
+        acc = memory[-1]
+    elif op == 40:
+        acc = 0
+    elif op == 41:
+        acc += 100
+    elif op == -3:
+        acc = 0 - acc
+    else:
+        return False
+    return True
+
+
+def inside(x, y):
+    return 0 <= x < WIDE and 0 <= y < 3
+
+
+def fill(x, y):
+    if not inside(x, y):
+        return 0
+    if screen[y][x] != 0:
+        return 0
+    screen[y][x] = 5
+    return 1 + fill(x + 1, y) + fill(x, y + 1)
+
+
+def find(items, wanted):
+    for i in range(len(items)):
+        if items[i] == wanted:
+            return i
+    return -1
+
+
+def sink(items):
+    for i in range(1, len(items)):
+        value = items[i]
+        j = i - 1
+        while j >= 0 and items[j] > value:
+            items[j + 1] = items[j]
+            j -= 1
+        items[j + 1] = value
+
+
+def run_machine():
+    global area, spot, acc
+    area = "machine"
+    expect("repeat len", len(memory) == 8)
+    expect("repeat rows", len(screen) == 3)
+    expect("repeat row", len(screen[0]) == 4)
+    for i in range(SIZE):
+        memory[i] = i * 3
+    spot = 0
+    acc = 0
+    known = 0
+    program = [1, 1, 1, 5, 2, 16, 41, 9, -3, 3, 17]
+    for op in program:
+        known += int(step(op))
+    expect("ops", known == 10)
+    expect("op store", memory[4] == 9)
+    expect("op last", acc == 21)
+    step(40)
+    step(40 - 43)
+    expect("op zero", acc == 0)
+    # Python reads spot before push changes it.
+    spot = 5
+    total = spot * 10 + push(7)
+    expect("order", total == 54)
+    # and it runs the right side before it looks at the place on the left.
+    spot = 5
+    memory[spot] = push(1)
+    expect("order store", memory[4] == 4)
+    expect("order place", memory[5] == 15)
+    screen[1][2] = 1
+    expect("fill", fill(0, 0) == 11)
+    expect("fill wall", screen[1][2] == 1)
+    expect("fill last", screen[-1][-1] == 5)
+    items = [5, -2, 9, 0, 5, 3]
+    sink(items)
+    expect("sort0", items[0] == -2)
+    expect("sort5", items[5] == 9)
+    expect("sort2", items[2] == 3)
+    expect("find", find(items, 9) == 5)
+    expect("find none", find(items, 77) == -1)
+    count = 3
+    blank = [7] * count
+    expect("times len", len(blank) == 3)
+    expect("times", blank[-1] == 7)
+    expect("in fixed", 3 in (1, 2, 3))
+    expect("not in fixed", count + 1 not in (1, 2, 3))
+    j = 2
+    for i in range(3):
+        j -= 1
+    expect("below zero", items[j] == 9)
+    left = 0
+    for i in range(4, 0, -1):
+        left = left * 10 + i
+    expect("count down", left == 4321)
 
 
 def run_dicts():
@@ -844,6 +1003,7 @@ run_lists()
 run_module_list()
 run_list_calls()
 run_grids()
+run_machine()
 run_dicts()
 run_try()
 run_tuples_sets()

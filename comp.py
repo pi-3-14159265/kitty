@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import copy
 import hashlib
 import json
 import math as _math
@@ -25,6 +27,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+import kitty_fast
 from kitty import BLOCKS, DECLARATIONS, MATH, MENUS, REQUIRED
 
 
@@ -291,6 +294,12 @@ class Proc:
         self.owned = []
 
 
+class Frame(dict):
+    """The names of one function, and how many times the function reads each."""
+
+    reads = {}
+
+
 class Ids:
     def __init__(self, short=False):
         self._n = 0
@@ -316,9 +325,12 @@ class Ids:
 
 
 class Project:
-    def __init__(self, lean=False, recursion=False, pause=False):
+    def __init__(self, lean=False, recursion=False, pause=False, fast=False):
         self.ids = Ids(short=lean)
         self.lean = lean
+        self.fast = fast
+        self.strings = {}
+        self.exposed = set()
         self.allow_recursion = recursion
         self.allow_pause = pause
         self.shared_vars = {}
@@ -359,6 +371,7 @@ class SpriteClass:
         self.math_aliases = set()
         self.math_names = {}
         self.module_decls = []
+        self.alone = False
 
 
 class Instance:
@@ -478,7 +491,7 @@ def _cloud_mismatch(scratch, cloud_here):
     return f"variable {name!r} is a cloud variable {where}. Give it cloud=True in both files, or in neither"
 
 
-def comp(scripts, output=None, warnings=None, *, lean=False, recursion=False, pause=False):
+def comp(scripts, output=None, warnings=None, *, lean=False, recursion=False, pause=False, fast=False):
     """Compile one or more kitty Python scripts into an .sb3 file.
 
     scripts: a path, or a list of paths. A directory adds every .py file in it.
@@ -487,8 +500,11 @@ def comp(scripts, output=None, warnings=None, *, lean=False, recursion=False, pa
     lean: custom blocks that cannot call themselves and never wait become one procedure.
     recursion: with lean, custom blocks that call themselves keep a frame for each call.
     pause: with lean, custom blocks that wait keep a frame for each call.
+    fast: a lean build with recursion and pause that also rewrites the script to run fewer blocks.
     Returns the output path.
     """
+    if fast:
+        lean = recursion = pause = True
     if not lean and (recursion or pause):
         names = [flag for flag, enabled in (("--recursion", recursion), ("--pause", pause)) if enabled]
         word = "is" if len(names) == 1 else "are"
@@ -498,10 +514,41 @@ def comp(scripts, output=None, warnings=None, *, lean=False, recursion=False, pa
     if not paths:
         raise CompileError("no Python scripts to compile")
     destination = Path(output) if output else _default_output(paths)
-    project = Project(lean=lean, recursion=recursion, pause=pause)
+    if not fast:
+        return _build(paths, destination, warnings, lean=lean, recursion=recursion, pause=pause)
+    noted = []
+    try:
+        built = _build(paths, destination, noted, lean=True, recursion=True, pause=True, fast=True)
+    except Exception as exc:
+        # The rewritten script is Kitty's own work, so a mistake in it is not the user's to fix.
+        noted = []
+        built = _build(paths, destination, noted, lean=True, recursion=True, pause=True)
+        why = exc if isinstance(exc, CompileError) else f"{type(exc).__name__}: {exc}"
+        noted.append(f"--fast could not speed this project up, so it was built with --lean ({why})")
+    warnings.extend(noted)
+    return built
+
+
+@contextlib.contextmanager
+def _room_to_nest():
+    """Each elif sits inside the one before it, so a chain of 200 goes deeper than Python normally allows."""
+    before = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(before, 20000 if sys.version_info >= (3, 11) else 3000))
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(before)
+
+
+@_room_to_nest()
+def _build(paths, destination, warnings, *, lean, recursion, pause, fast=False):
+    project = Project(lean=lean, recursion=recursion, pause=pause, fast=fast)
     project.warnings = warnings
     classes, units = _load_program(paths, warnings)
     instances = _program_instances(classes, units)
+    if fast:
+        project.strings, project.exposed = kitty_fast.facts(_parse(path) for path in paths)
+        _optimize_classes(classes, instances)
     stage = None
     sprites = []
     prepared = []
@@ -570,6 +617,21 @@ def comp(scripts, output=None, warnings=None, *, lean=False, recursion=False, pa
     return destination
 
 
+def _optimize_classes(classes, instances):
+    """Rewrite the methods of each sprite class that stands on its own.
+
+    A class with a parent or a child shares its methods, so they stay as they are.
+    """
+    names = {inst.sprite_name for inst in instances}
+    for cls in classes.values():
+        cls.alone = not cls.bases and not any(cls in other.bases for other in classes.values())
+        inside = {node.id for stmt in cls.node.body for node in ast.walk(stmt) if isinstance(node, ast.Name)}
+        if inside & {inst.sprite_name for inst in instances if inst.blueprint is cls}:
+            cls.alone = False  # it can also reach itself by its own name
+        if cls.alone:
+            kitty_fast.optimize(cls.method_order, receiver="self", waits_on=names)
+
+
 def _script_paths(scripts):
     if isinstance(scripts, (str, Path)):
         scripts = [scripts]
@@ -579,7 +641,7 @@ def _script_paths(scripts):
         if not path.exists():
             raise CompileError(f"not found: {path}")
         if path.is_dir():
-            found = sorted(file for file in path.glob("*.py") if file.name not in {"comp.py", "kitty.py", "decomp.py"})
+            found = sorted(file for file in path.glob("*.py") if file.name not in {"comp.py", "kitty.py", "decomp.py", "kitty_fast.py"})
             if not found:
                 raise CompileError(f"no Python scripts in {path}")
             paths.extend(found)
@@ -1223,6 +1285,13 @@ class Target:
         self._pausing = set()
         self._cyclic = set()
         self._classifying = set()
+        self._timing = None
+        self._early = frozenset()
+        self._changes = {}
+        self.plan = None
+        self._plan_fn = None
+        self._stop_returns = False
+        self.constant_lists = {}
 
     def prepare_sprite(self, inst):
         cls = inst.blueprint
@@ -1246,7 +1315,12 @@ class Target:
                 self._class_statement(stmt, decls)
         runtime = []
         self._walk_init(cls, binding, decls, runtime, set())
+        if self.project.fast and cls.alone:
+            declared = {name: self._declared(name, value) for name, (value, _node) in decls.items()}
+            self._make_plan(cls.method_order, [stmt for stmt, _binding, _cls in runtime], declared)
         for name, (value, node) in decls.items():
+            if self._bind_direct(name, value, node):
+                continue
             if isinstance(value, DictLiteral):
                 self._bind_dict(name, name, value.pairs, False, False, node, seed=True)
             elif isinstance(value, list):
@@ -1470,7 +1544,13 @@ class Target:
 
     def compile_body(self, stmts):
         self._read_imports(stmts)
+        if self.project.fast:
+            stmts = kitty_fast.optimize(stmts, strings=self.project.strings, waits_on=self.project.instances)
         declarations, rest = self._split(stmts)
+        if self.project.fast:
+            functions = [stmt for stmt in rest if isinstance(stmt, ast.FunctionDef) and not _is_ignored_function(stmt)]
+            scripts = [stmt for stmt in rest if not isinstance(stmt, (ast.FunctionDef, ast.Import, ast.ImportFrom))]
+            self._make_plan(functions, scripts, dict(self._declared_by(stmt) for stmt in declarations))
         for stmt in declarations:
             self._declare(stmt)
         self._collect_procedures(rest)
@@ -1496,6 +1576,76 @@ class Target:
             else:
                 buffer.append(stmt)
         self._flush_script(buffer)
+
+    # -- --fast: what kitty_fast.Plan needs to know, and what it decides
+
+    def _make_plan(self, functions, scripts, declared):
+        exposed = {name for name, facts in declared.items() if facts[-1]}
+        self.plan = kitty_fast.Plan(
+            functions, scripts, {name: facts[:-1] for name, facts in declared.items() if name is not None},
+            receiver=self.receiver, strings=exposed, unknown_vars=exposed, waits_on=self.project.instances,
+            open_methods=self.project.exposed if self.receiver else (),
+            list_slot=lambda call, index: self._slot_kind(call, index) == "list",
+            variable_slot=lambda call, index: self._slot_kind(call, index) == "variable",
+        )
+
+    def _slot_kind(self, call, index):
+        spec = BLOCKS.get(self._block_name(call.func) or "")
+        return spec.params[index][2] if spec is not None and index < len(spec.params) else None
+
+    def _declared(self, name, value, exposed=False):
+        """A declaration as the plan reads it. The last item says that code elsewhere can reach it by name."""
+        exposed = exposed or name in self.project.strings or (self.receiver is not None and name in self.project.exposed)
+        if isinstance(value, DictLiteral):
+            return "other" if exposed else "dict", (), exposed
+        if isinstance(value, list):
+            try:
+                shape, atoms = _flatten_list(value)
+            except ValueError:
+                return "other", exposed
+            return "other" if exposed else "list", shape, atoms, exposed
+        return "value", value, exposed
+
+    def _declared_by(self, stmt):
+        name = self._assigned_name(stmt)
+        call = self._decl_call(stmt)
+        if call is None or self._kitty_name(call.func) not in DECLARATIONS:
+            return name, self._declared(name, _constant(stmt.value))
+        args, kwargs = self._literal_call(call)
+        kind = self._kitty_name(call.func)
+        if kind not in {"variable", "list", "dict"}:
+            return name, ("other", True)
+        scratch = args[0] if args else kwargs.get("name")
+        empty = {"variable": 0, "list": [], "dict": DictLiteral([])}[kind]
+        value = args[1] if len(args) > 1 else kwargs.get("value", empty)
+        # The text of its own declaration is one use of the name. Any other could change it from somewhere else.
+        exposed = any(kwargs.get(flag) for flag in ("shared", "show", "cloud", "scratch"))
+        exposed = exposed or self.project.strings.get(scratch, 0) > 1 or (name != scratch and name in self.project.strings)
+        found = self._declared(None, empty if value is None else value, exposed)
+        return name or scratch, found
+
+    def _bind_direct(self, name, value, node, fn=None, scratch=None):
+        """Bind a list or dictionary that nothing else can hold as a plain Scratch list. False when it cannot be one."""
+        if self.plan is None or not self.plan.is_direct(name, fn):
+            return False
+        label = scratch or name
+        py_name = None if fn is not None else name
+        if isinstance(value, DictLiteral):
+            keys = self._bind_list(None, f"{label} keys", [key for key, _value in value.pairs], False, False, node, keep_local=True)
+            values = self._bind_list(None, f"{label} values", [item for _key, item in value.pairs], False, False, node, keep_local=True)
+            symbol = Map(label, keys, values)
+            if py_name:
+                self.symbols[f".keys.{py_name}"] = keys
+        else:
+            symbol = self._bind_list(
+                None, label, value, False, False, node, keep_local=True,
+                frozen=isinstance(value, FrozenList), unique=isinstance(value, UniqueList),
+            )
+        if py_name:
+            if py_name in self.symbols:
+                self._error(node, f"{py_name} is already defined")
+            self.symbols[py_name] = symbol
+        return symbol
 
     def _finish_results(self, proc):
         if proc.results or proc.result_list is not None or proc.result_dict is not None:
@@ -1679,15 +1829,36 @@ class Target:
         declarations = []
         rest = []
         declared = set()
+        sizes = {}
         for stmt in stmts:
+            stmt = self._with_sizes(stmt, sizes)
             if self._is_declaration(stmt, declared):
                 declarations.append(stmt)
                 target = self._assigned_name(stmt)
                 if target:
                     declared.add(target)
+                    if sizes is not None and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, int):
+                        sizes[target] = stmt.value
             else:
                 rest.append(stmt)
+                note = isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+                if not note and not isinstance(stmt, (ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom, ast.Pass)):
+                    sizes = None  # from here on, a statement may have changed the numbers
         return declarations, rest
+
+    def _with_sizes(self, stmt, sizes):
+        """cells = [0] * SIZE, with SIZE = 64 above it, starts as 64 zeros."""
+        if not sizes or self._assigned_name(stmt) is None:
+            return stmt
+        if _repeated_list(stmt.value) is None and _repeated_rows(stmt.value) is None:
+            return stmt
+
+        class Sizes(ast.NodeTransformer):
+            def visit_Name(self, node):
+                return sizes.get(node.id, node)
+
+        value = Sizes().visit(copy.deepcopy(stmt.value))
+        return self._mark(ast.Assign(targets=stmt.targets, value=value), stmt)
 
     def _is_declaration(self, stmt, declared):
         call = self._decl_call(stmt)
@@ -1721,6 +1892,8 @@ class Target:
             value = _constant(stmt.value)
         except ValueError as exc:
             self._error(stmt, str(exc))
+        if self._bind_direct(name, value, stmt):
+            return
         if isinstance(value, DictLiteral):
             self._bind_dict(name, name, value.pairs, False, False, stmt, seed=True)
         elif isinstance(value, list):
@@ -1762,6 +1935,8 @@ class Target:
                 initial = []
             if not isinstance(scratch, str) or not isinstance(initial, list):
                 self._error(call, "list declaration needs a name and a list of numbers or text")
+            if self._bind_direct(py_name or scratch, initial, call, scratch=scratch):
+                return
             concrete = bool(kwargs.get("scratch", False))
             self._bind_list(
                 py_name or scratch, scratch, initial, bool(kwargs.get("shared", False)), bool(kwargs.get("show", False)), call,
@@ -1776,6 +1951,8 @@ class Target:
                 initial = DictLiteral([])
             if not isinstance(initial, DictLiteral):
                 self._error(call, "dictionary value must look like {key: value}")
+            if self._bind_direct(py_name or scratch, initial, call, scratch=scratch):
+                return
             self._bind_dict(
                 py_name or scratch,
                 scratch,
@@ -2128,12 +2305,14 @@ class Target:
             self._store_value(owner.ident, Value("lit", 0), node),
         ]
 
-    def _shape_size(self, lst, dim, node):
+    def _shape_size(self, lst, dim, node, reads=2):
         column = self.heaps["list"]["shape"]
         starts, _lengths, _owner = column.span
         start = self._raw_item(starts, Value("var", lst.ident), node)
-        index = self._offset_index(start, Value("lit", dim + 1), node)
-        heads, pinned = self._pin_value(self._raw_item(column, index, node), node)
+        size = self._raw_item(column, self._offset_index(start, Value("lit", dim + 1), node), node)
+        if reads == 1 and self._can_wait(node):
+            return size
+        heads, pinned = self._pin_value(size, node)
         self._hoist(heads)
         return pinned
 
@@ -2203,6 +2382,9 @@ class Target:
         return lst, None
 
     def _offset_index(self, start, logical, node):
+        """Where item number logical of a list sits, when the list begins at start: start + logical - 1."""
+        if (logical.kind == "lit" and _is_number(logical.data)) or getattr(logical, "added", None) is not None:
+            return self._sum(start, self._minus_one(logical, node), node)
         total = self._binary("operator_add", "number", "NUM1", start, "NUM2", logical, False, node)
         return self._binary("operator_subtract", "number", "NUM1", total, "NUM2", Value("lit", 1), False, node)
 
@@ -2259,39 +2441,40 @@ class Target:
         starts, lengths, _owner = lst.span
         heads, start, length = self._span_pair(lst, frame, node)
         nonzero = self._binary("operator_gt", "text", "OPERAND1", length, "OPERAND2", Value("lit", 0), True, node)
+        after = self._sum(start, length, node)
+        at_end = self._binary("operator_gt", "text", "OPERAND1", after, "OPERAND2", self._raw_length(lst), True, node)
+        last = self._repeat_block(length, [self._raw_delete(lst, Value("lit", "last"), node)], node)
         loop = self._repeat_block(length, [self._raw_delete(lst, start, node)], node)
         shift = self._span_shift(starts, start, self._negate_number(length, node), frame, node, False)
-        heads.append(self._if_else(nonzero, [loop, *shift], [], node))
-        heads.append(self._raw_replace(lengths, Value("arg", frame), Value("lit", 0), node))
-        heads.append(self._raw_replace(starts, Value("arg", frame), Value("lit", 0), node))
+        zero = [
+            self._raw_replace(lengths, Value("arg", frame), Value("lit", 0), node),
+            self._raw_replace(starts, Value("arg", frame), Value("lit", 0), node),
+        ]
+        heads.append(self._if_else(nonzero, [self._if_else(at_end, [last], [loop, *shift], node), *zero], [], node))
         return heads
 
     def _span_add_body(self, lst, frame, item, node):
         starts, lengths, _owner = lst.span
-        heads, start, length = self._span_pair(lst, frame, node)
-        empty = self._binary("operator_equals", "text", "OPERAND1", length, "OPERAND2", Value("lit", 0), True, node)
-        pinned, data_len = self._pin_value(self._raw_length(lst), node)
-        heads.extend(pinned)
-        new_start = self._binary("operator_add", "number", "NUM1", data_len, "NUM2", Value("lit", 1), False, node)
-        yes = [
-            self._raw_replace(starts, Value("arg", frame), new_start, node),
+        number = Value("arg", frame)
+        length = lambda: self._raw_item(lengths, number, node)
+        grown = lambda: self._raw_replace(lengths, number, self._sum(length(), Value("lit", 1), node), node)
+        after = self._sum(self._raw_item(starts, number, node), length(), node)
+        at_end = self._binary("operator_gt", "text", "OPERAND1", after, "OPERAND2", self._raw_length(lst), True, node)
+        empty = self._binary("operator_equals", "text", "OPERAND1", length(), "OPERAND2", Value("lit", 0), True, node)
+        begin = [
             self._raw_add(lst, Value("arg", item), node),
-            self._raw_replace(lengths, Value("arg", frame), Value("lit", 1), node),
+            self._raw_replace(starts, number, self._raw_length(lst), node),
+            self._raw_replace(lengths, number, Value("lit", 1), node),
         ]
-        pos = self._binary("operator_add", "number", "NUM1", start, "NUM2", length, False, node)
-        placed, pos = self._pin_value(pos, node)
-        at_end = self._binary("operator_gt", "text", "OPERAND1", pos, "OPERAND2", data_len, True, node)
-        grown = self._binary("operator_add", "number", "NUM1", length, "NUM2", Value("lit", 1), False, node)
+        placed, pos = self._pin_value(self._sum(self._raw_item(starts, number, node), length(), node), node)
         middle = [
+            *placed,
             self._raw_insert(lst, pos, Value("arg", item), node),
             *self._span_shift(starts, pos, Value("lit", 1), frame, node, True),
+            grown(),
         ]
-        no = placed + [
-            self._if_else(at_end, [self._raw_add(lst, Value("arg", item), node)], middle, node),
-            self._raw_replace(lengths, Value("arg", frame), grown, node),
-        ]
-        heads.append(self._if_else(empty, yes, no, node))
-        return heads
+        # The list that grew last is at the end of the shared list, so the next append is one block.
+        return [self._if_else(at_end, [self._raw_add(lst, Value("arg", item), node), grown()], [self._if_else(empty, begin, middle, node)], node)]
 
     def _span_insert_body(self, lst, frame, index, item, node):
         starts, lengths, _owner = lst.span
@@ -2331,51 +2514,46 @@ class Target:
         no = [choose, *placed, self._raw_delete(lst, physical, node), *counted]
         no.append(self._raw_replace(lengths, Value("arg", frame), new_len, node))
         no.append(self._if_else(zero, [self._raw_replace(starts, Value("arg", frame), Value("lit", 0), node)], [], node))
-        no.extend(self._span_shift(starts, physical, Value("lit", -1), frame, node, False))
+        moved = self._not_value(self._binary("operator_gt", "text", "OPERAND1", physical, "OPERAND2", self._raw_length(lst), True, node), node)
+        no.append(self._if_else(moved, self._span_shift(starts, physical, Value("lit", -1), frame, node, False), [], node))
         heads.append(self._if_else(is_all, yes, no, node))
         return heads
 
     def _span_contains(self, lst, item, node):
-        storage, frame = self._backing(lst)
-        starts, _lengths, _owner = storage.span
-        heads, item = self._pin_value(item, node)
-        pinned, start, length = self._span_pair(storage, frame, node)
-        heads.extend(pinned)
-        flag = self._hidden_var(node, 0)
-        index = self._hidden_var(node, 1)
-        current = self._raw_item(storage, self._offset_index(start, Value("var", index), node), node)
-        same = self._binary("operator_equals", "text", "OPERAND1", current, "OPERAND2", item, True, node)
-        body = [
-            self._if_else(same, [self._store_value(flag, Value("lit", 1), node)], [], node),
-            self._change_var(index, Value("lit", 1), node),
-        ]
-        heads.extend([
-            self._store_value(flag, Value("lit", 0), node),
-            self._store_value(index, Value("lit", 1), node),
-            self._repeat_block(length, body, node),
-        ])
-        return heads, Value("var", flag, True)
+        heads, found = self._span_index_of(lst, item, node)
+        return heads, self._binary("operator_gt", "text", "OPERAND1", found, "OPERAND2", Value("lit", 0), True, node)
 
     def _span_index_of(self, lst, item, node):
+        """The Scratch index of an item, or 0. The list shares its Scratch list with others.
+
+        Scratch's own search covers the whole shared list and gives the first match. A match inside this list is the
+        answer, and a match after it, or none at all, means the item is not here. Only a match in front of this list
+        leaves the question open, and then the items are read one at a time.
+        """
         storage, frame = self._backing(lst)
-        starts, _lengths, _owner = storage.span
+        starts, lengths, _owner = storage.span
         heads, item = self._pin_value(item, node)
-        pinned, start, length = self._span_pair(storage, frame, node)
-        heads.extend(pinned)
-        found = self._hidden_var(node, 0)
-        index = self._hidden_var(node, 1)
-        current = self._raw_item(storage, self._offset_index(start, Value("var", index), node), node)
-        same = self._binary("operator_equals", "text", "OPERAND1", current, "OPERAND2", item, True, node)
-        fresh = self._binary("operator_equals", "text", "OPERAND1", Value("var", found), "OPERAND2", Value("lit", 0), True, node)
-        match = self._boolean_pair("operator_and", same, fresh, node)
-        body = [
-            self._if_else(match, [self._store_value(found, Value("var", index), node)], [], node),
-            self._change_var(index, Value("lit", 1), node),
+        place = self._hidden_var(node)
+        found = self._hidden_var(node)
+        start = lambda: self._raw_item(starts, frame, node)
+        length = lambda: self._raw_item(lengths, frame, node)
+        less = lambda a, b: self._binary("operator_lt", "text", "OPERAND1", a, "OPERAND2", b, True, node)
+        more = lambda a, b: self._binary("operator_gt", "text", "OPERAND1", a, "OPERAND2", b, True, node)
+        gap = self._binary("operator_subtract", "number", "NUM1", Value("var", place), "NUM2", start(), False, node)
+        here = self._raw_item(storage, self._offset_index(start(), Value("var", found), node), node)
+        same = self._binary("operator_equals", "text", "OPERAND1", here, "OPERAND2", item, True, node)
+        ended = self._boolean_pair("operator_or", more(Value("var", found), length()), same, node)
+        scan = [
+            self._store_value(found, Value("lit", 1), node),
+            self._repeat_until_block(ended, [self._change_var(found, Value("lit", 1), node)], node),
         ]
+        in_front = self._boolean_pair("operator_and", less(Value("var", found), Value("lit", 1)), more(Value("var", place), Value("lit", 0)), node)
+        outside = self._boolean_pair("operator_or", less(Value("var", found), Value("lit", 1)), more(Value("var", found), length()), node)
         heads.extend([
-            self._store_value(found, Value("lit", 0), node),
-            self._store_value(index, Value("lit", 1), node),
-            self._repeat_block(length, body, node),
+            self._store_value(place, self._raw_item_number(storage, item, node), node),
+            self._store_value(found, self._sum(gap, Value("lit", 1), node), node),
+            self._if_else(in_front, scan, [], node),
+            self._if_else(outside, [self._store_value(found, Value("lit", 0), node)], [], node),
         ])
         return heads, Value("var", found)
 
@@ -2540,6 +2718,14 @@ class Target:
         self._place(hat)
 
     def _compile_function(self, fn):
+        outer = self._plan_fn
+        self._plan_fn = fn
+        try:
+            self._compile_script(fn)
+        finally:
+            self._plan_fn = outer
+
+    def _compile_script(self, fn):
         if _is_ignored_function(fn):
             self.ignored_names.add(fn.name)
             return
@@ -2685,7 +2871,9 @@ class Target:
             param = Arg(name, f"arg{len(params)}", boolean)
             param.default = False if boolean and default is NO_DEFAULT else default
             param.keyword_only = keyword_only
-            params.append(param)
+            param.alias = self.plan.alias(fn, name) if self.plan is not None else None
+            if param.alias is None:
+                params.append(param)
             return param
 
         for arg, default in pairs:
@@ -2730,7 +2918,7 @@ class Target:
         if proc.returns and not defer_results:
             self._finish_results(proc)
         for param in user_params:
-            param.carries = _carried_kind(fn, param.name)
+            param.carries = _carried_kind(fn, param.name) if param.alias is None else None
         return proc
 
     def _gather_lambdas(self, stmts, found):
@@ -3127,7 +3315,11 @@ class Target:
                     if not _contains_return(lowered):
                         label = "boolean" if proc.returns == "boolean" else "number"
                         self._error(fn, f"a {label} function must return a value")
-                    lowered = self._lower_returns(lowered)
+                    if self.project.fast and not any(isinstance(node, ast.Try) for node in ast.walk(fn)):
+                        self._stop_returns = True
+                        kitty_fast.mark_last_returns(lowered)
+                    else:
+                        lowered = self._lower_returns(lowered)
                 elif _contains_return(lowered):
                     self._error(fn, "return belongs in a @kitty.number or @kitty.boolean function")
                 frame, inits = self._prepare_locals(lowered, proc.name, proc.user_params, fn)
@@ -3137,7 +3329,7 @@ class Target:
                 if proc.kw:
                     frame[proc.kw.name] = proc.kw
                     frame[proc.kw.count.name] = proc.kw.count
-                resets = self._lean_resets(frame, fn)
+                resets = self._lean_resets(frame, fn, lowered)
                 self.scope.append(frame)
                 try:
                     self._compile_nested(lowered, proc.name, fn)
@@ -3152,16 +3344,25 @@ class Target:
         finally:
             self.frame_arg, self.scope_args, self.frame_lists, self.span_lists, self.current_proc, self.frame_depth = saved
 
-    def _lean_resets(self, frame, node):
+    def _lean_resets(self, frame, node, stmts):
         """Each call starts from zero. A lean local is one sprite variable, so the previous call would otherwise leave its value behind."""
+        early = None
+        if self.project.fast and not _holds_functions(stmts):
+            early = kitty_fast.read_before_set(stmts)  # every other local gets a value before it is read
+        shared = {id(symbol) for symbol in self.symbols.values()}
         heads = []
-        for value in frame.values():
+        for name, value in frame.items():
+            if id(value) in shared or (early is not None and name not in early):
+                continue
             if isinstance(value, Var):
                 heads.append(self._store_value(value, Value("lit", 0), node))
             elif isinstance(value, Lst) and value.ident is None and value.span is None:
                 heads.append(self._raw_clear(value))
-        for var in self.current_proc.frame_result_vars:
-            heads.append(self._store_value(var, Value("lit", 0), node))
+            elif isinstance(value, Map) and value.ident is None:
+                heads.extend([self._raw_clear(value.keys), self._raw_clear(value.values)])
+        if early is None or not kitty_fast.always_returns(stmts):
+            for var in self.current_proc.frame_result_vars:
+                heads.append(self._store_value(var, Value("lit", 0), node))
         return heads
 
     def _lean_epilogue(self, proc, node):
@@ -3171,7 +3372,14 @@ class Target:
         return heads
 
     def _compile_proc_body(self, fn, proc=None):
-        proc = proc or self.procedures[fn.name]
+        saved = (self._plan_fn, self._stop_returns)
+        self._plan_fn, self._stop_returns = fn, False
+        try:
+            self._compile_proc(fn, proc or self.procedures[fn.name])
+        finally:
+            self._plan_fn, self._stop_returns = saved
+
+    def _compile_proc(self, fn, proc):
         if self.project.lean:
             self._prepare_lean()
             if self._lean_choice(fn) == "lean":
@@ -3424,18 +3632,129 @@ class Target:
         heads = []
         for stmt in stmts:
             heads.extend(self._compile_stmt(stmt))
+            if self._stop_returns and isinstance(stmt, ast.Return):
+                break  # nothing after a return runs
         return heads
 
     def _compile_stmt(self, stmt):
         self.hoist_stack.append([])
         self.ephemeral_stack.append([])
+        timing = self._timing, self._early
+        self._timing, self._early = self._statement_timing(stmt)
         try:
             heads = self._compile_stmt_inner(stmt)
             extra = self._release_owners(self.ephemeral_stack[-1], stmt)
+            if self._stop_returns and isinstance(stmt, ast.Return) and not getattr(stmt, "kitty_last", False):
+                extra.extend(self._lean_epilogue(self.current_proc, stmt))
+                stop = self._new_block("control_stop")
+                self.blocks[stop]["fields"]["STOP_OPTION"] = ["this script", None]
+                extra.append(stop)
         finally:
             hoisted = self.hoist_stack.pop()
             self.ephemeral_stack.pop()
+            self._timing, self._early = timing
         return hoisted + heads + extra
+
+    def _statement_timing(self, stmt):
+        """What a statement must copy before the custom blocks in it run: (parts that can wait, parts that cannot).
+
+        A custom block or pop runs before the block that uses its answer. What Python reads before that call is
+        copied to a variable first, so the call cannot change it. The first set holds the ids of the nodes that the
+        statement's own block can read. It is None for a statement that becomes several blocks, which copies every
+        list item it reads. The second set holds the ids of the nodes that a later call could change.
+        """
+        together = True
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            # Python works out the right side first, then the place on the left.
+            parts = [stmt.value, *(stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])]
+            together = isinstance(stmt, ast.Assign)
+        elif isinstance(stmt, ast.AugAssign):
+            parts = [stmt.target, stmt.value]
+        elif isinstance(stmt, (ast.Expr, ast.Return)):
+            parts = [stmt.value]
+        elif isinstance(stmt, (ast.If, ast.While)):
+            parts = [stmt.test]
+        elif isinstance(stmt, ast.For):
+            parts, together = [stmt.iter], False
+        elif isinstance(stmt, ast.With):
+            parts, together = [item.context_expr for item in stmt.items], False
+        else:
+            return None, frozenset()
+        order = []
+        calls = []  # (how much of the order is before the call's own inputs, the call)
+
+        def visit(node):
+            nonlocal together
+            first = len(order)
+            if isinstance(node, (ast.List, ast.Set, ast.Dict, ast.ListComp, ast.SetComp)):
+                together = False
+            for child in ast.iter_child_nodes(node):
+                if isinstance(node, ast.Compare) and any(
+                    child is other and _constant_choices(op, other) for op, other in zip(node.ops, node.comparators)
+                ):
+                    continue
+                if isinstance(child, ast.Tuple) and not (isinstance(node, ast.Subscript) and child is node.slice):
+                    together = False
+                visit(child)
+            order.append(node)
+            if isinstance(node, ast.Call) and self._changes_things(node):
+                calls.append((first, node))
+
+        for part in parts:
+            if part is not None:
+                together = together and not isinstance(part, ast.Tuple)
+                visit(part)
+        if isinstance(stmt, ast.Expr) and self._collection_name(stmt.value) in {"extend", "update"}:
+            together = False
+        barrier = max((first for first, _call in calls), default=0)
+        early = set()
+        for first, call in calls:
+            changed = None
+            for node in order[:first]:
+                if isinstance(node, (ast.Name, ast.Attribute)):
+                    changed = self._changed_by(call) if changed is None else changed
+                    if _name_key(node) in changed:
+                        early.add(id(node))
+                elif isinstance(node, (ast.Call, ast.Subscript)) or (
+                    isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
+                ):
+                    early.add(id(node))
+        return ({id(node) for node in order[barrier:]} if together else None), early
+
+    def _changed_by(self, call):
+        """The variables that this call can give a new value, itself or through the functions it calls."""
+        proc = self._proc_from_call(call)
+        changed, seen, waiting = set(), set(), [call.func if proc is None or proc.fn is None else proc.fn]
+        while waiting:
+            fn = waiting.pop()
+            if id(fn) in seen:
+                continue
+            seen.add(id(fn))
+            if id(fn) not in self._changes:
+                self._changes[id(fn)] = (fn, *_stores_and_calls(fn))
+            _fn, stored, called = self._changes[id(fn)]
+            changed |= stored
+            waiting.extend(
+                proc.fn for proc in self.procedures.values()
+                if proc.fn is not None and called & {proc.name, getattr(proc.fn, "name", None)}
+            )
+        return changed
+
+    def _changes_things(self, call):
+        """This value runs blocks that can change variables and lists."""
+        if isinstance(call.func, ast.Lambda) or _is_super_call(call):
+            return True
+        if isinstance(call.func, ast.Attribute) and call.func.attr == "pop":
+            return True
+        return self._proc_from_call(call) is not None
+
+    @staticmethod
+    def _collection_name(call):
+        return call.func.attr if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) else None
+
+    def _can_wait(self, node):
+        """This part of the statement can be read by the block that uses it."""
+        return self._timing is not None and id(node) in self._timing
 
     def _compile_stmt_inner(self, stmt):
         if isinstance(stmt, ast.Pass):
@@ -3564,15 +3883,13 @@ class Target:
         if value.kind == "lit" and isinstance(value.data, bool):
             number = 1 if value.data else 0
             return [self._store_value(var, Value("lit", number), node)]
-        block = self._new_block("control_if_else")
-        self._apply_boolean(block, "CONDITION", value, node)
-        yes = self._store_value(var, Value("lit", 1), node)
-        no = self._store_value(var, Value("lit", 0), node)
-        self._link([yes], block)
-        self.blocks[block]["inputs"]["SUBSTACK"] = [2, yes]
-        self._link([no], block)
-        self.blocks[block]["inputs"]["SUBSTACK2"] = [2, no]
-        return [block]
+        if value.kind == "var" and value.boolean:
+            return [self._store_value(var, value, node)]
+        if not value.boolean and not (value.kind == "arg" and value.data.boolean):
+            self._error(node, "Scratch needs a boolean block here, such as a comparison or touching")
+        # Scratch counts true as 1 and false as 0.
+        number = self._binary("operator_add", "number", "NUM1", value, "NUM2", Value("lit", 0), False, node)
+        return [self._store_value(var, number, node)]
 
     def _hoist_proc_value(self, proc, call):
         if not self.hoist_stack:
@@ -3591,46 +3908,17 @@ class Target:
         self.hoist_stack[-1].extend(heads)
         return Value("list", lst)
 
-    def _emit_returning_call(self, proc, call):
+    def _emit_returning_call(self, proc, call, direct=False):
         values = self._bind_proc_args(proc, call)
-        held = self.frame_arg
-        self.frame_arg = None
-        plains = []
-        try:
-            for _result in proc.results:
-                self._stub_n += 1
-                plains.append(self._bind_var(None, f".r{self._stub_n}", 0, False, False, call, keep_local=True))
-        finally:
-            self.frame_arg = held
-        stub = self._make_stub(proc, plains, call)
-        self.hoist_stack[-1].append(self._call_block(stub, values, call))
+        self.hoist_stack[-1].append(self._call_block(proc, values, call))
+        if direct or self._can_wait(call):
+            return list(proc.results)  # read before anything can call the block again
         outputs = []
-        for plain in plains:
-            if held is not None:
-                framed = self._hidden_var(call)
-                self.hoist_stack[-1].append(self._store_value(framed, Value("var", plain), call))
-                outputs.append(framed)
-            else:
-                outputs.append(plain)
+        for result in proc.results:
+            copied = self._fresh_id(call) if self.frame_arg is None else self._hidden_var(call)
+            self.hoist_stack[-1].append(self._store_value(copied, Value("var", result), call))
+            outputs.append(copied)
         return outputs
-
-    def _make_stub(self, proc, plains, node):
-        self._stub_n += 1
-        number = self._stub_n
-        params = []
-        for index, param in enumerate(proc.params):
-            copied = Arg(param.name, f"s{number}_{index}", param.boolean)
-            copied.default = param.default
-            params.append(copied)
-        label = f".use {number}"
-        stub = Proc(label, params, proc.warp, self._proccode(label, params))
-        call = self._call_block(proc, [Value("arg", param) for param in params], node)
-        copies = [
-            self._store_value(plain, Value("var", result), node)
-            for plain, result in zip(plains, proc.results)
-        ]
-        self._define_stack(stub, [call, *copies], node)
-        return stub
 
     def _call_block(self, proc, values, node):
         if len(values) != len(proc.params):
@@ -3943,21 +4231,10 @@ class Target:
         return [self._emit_spec(spec, expr)]
 
     def _compile_if(self, stmt):
-        if stmt.orelse:
-            block = self._new_block("control_if_else")
-        else:
-            block = self._new_block("control_if")
-        self._apply_boolean(block, "CONDITION", self._compile_expr(stmt.test), stmt.test)
+        test = self._compile_expr(stmt.test)
         then_heads = self._compile_stmts(stmt.body)
-        self._link(then_heads, block)
-        if then_heads:
-            self.blocks[block]["inputs"]["SUBSTACK"] = [2, then_heads[0]]
-        if stmt.orelse:
-            else_heads = self._compile_stmts(stmt.orelse)
-            self._link(else_heads, block)
-            if else_heads:
-                self.blocks[block]["inputs"]["SUBSTACK2"] = [2, else_heads[0]]
-        return block
+        else_heads = self._compile_stmts(stmt.orelse)
+        return self._if_else(test, then_heads, else_heads, stmt.test, keep_else=bool(stmt.orelse))
 
     def _compile_for(self, stmt):
         if stmt.orelse:
@@ -3972,16 +4249,48 @@ class Target:
 
     def _compile_range_for(self, stmt):
         start, stop, step, times, heads = self._range_parts(stmt.iter)
+        setup, times = self._counted_once(times, stmt)
+        heads.extend(setup)
         name = stmt.target.id
         body = self._compile_stmts(stmt.body)
         if name != "_":
             var = self._loop_var(name, stmt)
+            if self._counts_itself(stmt, start, step, times):
+                before = self._combine_numbers(ast.Sub(), start, step, stmt)
+                heads.append(self._store_value(var, before, stmt))
+                heads.append(self._repeat_block(times, [self._change_var(var, step, stmt), *body], stmt.iter))
+                return heads
             cursor = self._hidden_var(stmt)
             heads.append(self._store_value(cursor, start, stmt))
             body = [self._store_value(var, Value("var", cursor), stmt), *body]
             body.append(self._change_var(cursor, step, stmt))
         heads.append(self._repeat_block(times, body, stmt.iter))
         return heads
+
+    def _counts_itself(self, stmt, start, step, times):
+        """The loop variable can be the counter: a local that the body never sets, with no pass left out.
+
+        With no passes at all the variable would be left one step early, so either the count is known
+        or nothing outside the loop reads the variable.
+        """
+        name = stmt.target.id
+        frame = self.scope[-1] if self.scope else {}
+        if not isinstance(frame.get(name), Var):
+            return False
+        for value in (start, step):
+            if value.kind == "lit" and not isinstance(value.data, int):
+                return False
+        inside = 0
+        for node in ast.walk(ast.Module(body=stmt.body, type_ignores=[])):
+            if isinstance(node, ast.Name) and node.id == name:
+                if not isinstance(node.ctx, ast.Load):
+                    return False
+                inside += 1
+            elif isinstance(node, (ast.FunctionDef, ast.Lambda)):
+                return False
+        if not isinstance(frame, Frame):
+            return True  # the name of a comprehension, which nothing else can read
+        return (times.kind == "lit" and _is_number(times.data) and times.data > 0) or inside == frame.reads.get(name, 0)
 
     def _compile_each(self, stmt):
         symbol = self._iter_symbol(stmt.iter)
@@ -3991,19 +4300,33 @@ class Target:
             sequence = symbol
         else:
             self._error(stmt.iter, "for walks range(...), a list, or a dictionary")
-        index = self._hidden_var(stmt, 1)
-        times = self._length_of(sequence, stmt)
-        body = []
-        if stmt.target.id != "_":
-            var = self._loop_var(stmt.target.id, stmt)
-            item = self._item_value(sequence, Value("var", index), stmt)
-            body.append(self._store_value(var, item, stmt))
-        body.extend(self._compile_stmts(stmt.body))
+        setup, times = self._counted_once(self._length_of(sequence, stmt), stmt)
+        if stmt.target.id == "_":
+            return [*setup, self._repeat_block(times, self._compile_stmts(stmt.body), stmt)]
+        first, index, number = self._walk_index(sequence, stmt)
+        var = self._loop_var(stmt.target.id, stmt)
+        item = self._item_value(sequence, number(), stmt)
+        body = [self._store_value(var, item, stmt), *self._compile_stmts(stmt.body)]
         body.append(self._change_var(index, Value("lit", 1), stmt))
         return [
-            self._store_value(index, Value("lit", 1), stmt),
+            *setup,
+            self._store_value(index, first, stmt),
             self._repeat_block(times, body, stmt),
         ]
+
+    def _counted_once(self, times, node):
+        """The number of passes for repeat, which reads its input again on every pass. --fast works it out once."""
+        return self._pin_value(times, node) if self.project.fast else ([], times)
+
+    def _walk_index(self, lst, node):
+        """A count through a list: where it starts, its variable, and a function that gives the index it stands for.
+
+        A list inside a shared list is found at start + count, so its count begins at 0.
+        """
+        index = self._hidden_var(node, 1)
+        if self._backing(lst)[1] is None:
+            return Value("lit", 1), index, lambda: Value("var", index)
+        return Value("lit", 0), index, lambda: self._plus_one(Value("var", index), node)
 
     def _loop_var(self, name, node):
         symbol = self._lookup(name)
@@ -4261,8 +4584,11 @@ class Target:
             self._error(stmt, "set a dictionary key with scores[key] = value, or call scores.update(...)")
         if not isinstance(symbol, Var):
             self._error(stmt, f"{py_name} is not a variable")
-        value = self._compile_expr(stmt.value)
         current = Value("var", symbol)
+        if id(stmt.target) in self._early:
+            before = self._copied(current, stmt)
+            return self._store_value(symbol, self._combine(stmt.op, before, self._compile_expr(stmt.value), stmt), stmt)
+        value = self._compile_expr(stmt.value)
         if _either_text(current, value):
             return self._store_value(symbol, self._combine(stmt.op, current, value, stmt), stmt)
         if isinstance(stmt.op, (ast.Add, ast.Sub)) and not getattr(symbol, "frame", None):
@@ -4277,6 +4603,18 @@ class Target:
         return self._store_value(symbol, result, stmt)
 
     def _compile_expr(self, node):
+        value = self._compile_value(node)
+        if id(node) in self._early and value.kind in {"var", "block"} and self.hoist_stack:
+            return self._copied(value, node)
+        return value
+
+    def _copied(self, value, node):
+        """A copy of this value, made now."""
+        kept = self._hidden_var(node)
+        self._hoist([self._store_value(kept, value, node)])
+        return Value("var", kept, value.boolean)
+
+    def _compile_value(self, node):
         if isinstance(node, ast.Constant):
             if node.value is None or isinstance(node.value, (bytes, type(...))):
                 self._error(node, "this value has no Scratch block")
@@ -4610,7 +4948,10 @@ class Target:
         }
         for op_type, (opcode, left_name, right_name) in ops.items():
             if isinstance(op, op_type):
-                return self._binary(opcode, "number", left_name, left, right_name, right, False, node)
+                result = self._binary(opcode, "number", left_name, left, right_name, right, False, node)
+                if op_type in (ast.Add, ast.Sub) and right.kind == "lit" and isinstance(right.data, int):
+                    result.added = (left, right.data if op_type is ast.Add else -right.data)
+                return result
         if isinstance(op, ast.FloorDiv):
             divided = self._binary("operator_divide", "number", "NUM1", left, "NUM2", right, False, node)
             return self._compile_math("floor", divided, node)
@@ -4762,7 +5103,7 @@ class Target:
         if not isinstance(other, Lst):
             self._error(node, "extend takes a list")
         self._flat_list(other, node)
-        return self._walk_list(other, lambda index: [self._add_item(lst, self._item_value(other, Value("var", index), owner), owner)], owner)
+        return self._walk_list(other, lambda index: [self._add_item(lst, self._item_value(other, index(), owner), owner)], owner)
 
     def _remove_item(self, lst, item, node):
         heads, item = self._pin_value(item, node)
@@ -4820,7 +5161,9 @@ class Target:
         while f".v{number}" in self.scratch_vars:
             number += 1
         temp = self._bind_var(None, f".v{number}", 0, False, False, node)
-        yes = [self._store_value(temp, self._item_value(mapping.values, self._item_number(mapping.keys, key, node), node), node)]
+        found, index = self._pinned_index(mapping.keys, key, node)
+        heads.extend(found)
+        yes = [self._store_value(temp, self._item_value(mapping.values, index, node), node)]
         self.hoist_stack.append([])
         try:
             default_value = self._compile_expr(default_node)
@@ -4828,13 +5171,7 @@ class Target:
         finally:
             self.hoist_stack.pop()
         no = default_heads + [self._store_value(temp, default_value, node)]
-        block = self._new_block("control_if_else")
-        self._apply_boolean(block, "CONDITION", self._list_contains(mapping.keys, key, node), node)
-        self._link(yes, block)
-        self.blocks[block]["inputs"]["SUBSTACK"] = [2, yes[0]]
-        self._link(no, block)
-        self.blocks[block]["inputs"]["SUBSTACK2"] = [2, no[0]]
-        heads.append(block)
+        heads.append(self._if_else(self._is_found(index, node), yes, no, node))
         self.hoist_stack[-1].extend(heads)
         return Value("var", temp)
 
@@ -4853,19 +5190,19 @@ class Target:
             other.keys,
             lambda index: self._dict_upsert_values(
                 mapping,
-                self._item_value(other.keys, Value("var", index), owner),
-                self._item_value(other.values, Value("var", index), owner),
+                self._item_value(other.keys, index(), owner),
+                self._item_value(other.values, index(), owner),
                 owner,
             ),
             owner,
         )
 
     def _walk_list(self, lst, step, node):
-        index = self._hidden_var(node, 1)
-        body = step(index)
+        first, index, number = self._walk_index(lst, node)
+        body = step(number)
         body.append(self._change_var(index, Value("lit", 1), node))
         return [
-            self._store_value(index, Value("lit", 1), node),
+            self._store_value(index, first, node),
             self._repeat_block(self._length_of(lst, node), body, node),
         ]
 
@@ -4913,11 +5250,23 @@ class Target:
         left = self._compile_expr(node.left)
         current = None
         for op, comparator in zip(node.ops, node.comparators):
-            right = self._compile_expr(comparator)
+            choices = _constant_choices(op, comparator)
+            right = self._compile_expr(comparator) if choices is None else self._constant_list(choices, node)
             piece = self._one_compare(op, left, right, node)
             current = piece if current is None else self._boolean_pair("operator_and", current, piece, node)
             left = right
         return current
+
+    def _constant_list(self, items, node):
+        key = tuple(_scratch_literal(item) for item in items)
+        if key not in self.constant_lists:
+            saved = self.frame_arg
+            self.frame_arg = None
+            try:
+                self.constant_lists[key] = self._bind_list(None, ".choices", items, False, False, node, keep_local=True)
+            finally:
+                self.frame_arg = saved
+        return Value("list", self.constant_lists[key])
 
     def _one_compare(self, op, left, right, node):
         if isinstance(op, (ast.In, ast.NotIn)):
@@ -4994,8 +5343,8 @@ class Target:
             self._error(target, "a tuple cannot be changed")
         if container.data.unique:
             self._error(target, "a set has no positions. Use add or discard")
-        index = self._flat_index(container.data, exprs, target)
         value = self._compile_expr(value_node)
+        index = self._flat_index(container.data, exprs, target)
         return self._replace_item(container.data, index, value, target)
 
     def _compile_augitem(self, stmt):
@@ -5012,11 +5361,29 @@ class Target:
         if container.data.unique:
             self._error(stmt.target, "a set has no positions. Use add or discard")
         index = self._flat_index(container.data, exprs, stmt.target)
-        heads, index = self._reusable_number(index, stmt)
-        current = self._item_value(container.data, index, stmt)
+        lst = container.data
+        storage, frame = self._backing(lst)
+        if frame is not None and self._can_wait(stmt.target) and not (index.kind == "lit" and index.data == "all"):
+            # Nothing in this statement can move the list, so its place in the shared list is worked out once.
+            index = self._span_physical(lst, index, stmt)
+            lst = storage
+            read, write = self._raw_item, self._raw_replace
+        else:
+            read, write = self._item_value, self._replace_item
+        added = getattr(index, "added", None)
+        if added is not None and added[0].kind in {"var", "arg"} and frame is None:
+            # Working out i + 1 twice takes less time than keeping it in a variable.
+            heads, again = [], self._combine_numbers(ast.Add(), added[0], Value("lit", added[1]), stmt)
+        else:
+            heads, index = self._reusable_number(index, stmt)
+            again = index
+        current = read(lst, index, stmt)
+        if id(stmt.target) in self._early:
+            self._hoist(heads)
+            heads, current = [], self._copied(current, stmt)
         value = self._compile_expr(stmt.value)
         total = self._combine(stmt.op, current, value, stmt)
-        heads.append(self._replace_item(container.data, index, total, stmt))
+        heads.append(write(lst, again, total, stmt))
         return heads
 
     def _peel_subscripts(self, node):
@@ -5061,7 +5428,7 @@ class Target:
         if len(exprs) == rank:
             return None
         if value.data.ident is not None:
-            return self._shape_size(value.data, len(exprs), node)
+            return self._shape_size(value.data, len(exprs), node, reads=1)
         return Value("lit", value.data.shape[len(exprs)])
 
     def _flat_index(self, lst, exprs, node):
@@ -5075,35 +5442,41 @@ class Target:
             self._error(node, f"{lst.name} has one dimension")
         values = [self._compile_expr(expr) for expr in exprs]
         if not rank:
+            if self._never_negative(exprs[0], values[0]):
+                return self._plus_one(self._kept(values[0], node), node)
             length = self._length_of(lst) if _index_needs_length(values[0]) else 0
             return self._python_to_scratch_index(values[0], length, node, allow_menu=True)
         if any(value.kind == "lit" and isinstance(value.data, str) for value in values):
             self._error(node, f"indexes of {lst.name} are numbers starting at 0")
-        numbers = []
-        converted = []
-        all_lit = True
-        runtime = lst.ident is not None
-        for dim, value in enumerate(values):
-            if value.kind == "lit" and _is_number(value.data):
-                numbers.append(value.data)
-            else:
-                all_lit = False
-            size = self._shape_size(lst, dim, node) if runtime else lst.shape[dim]
-            converted.append(self._python_to_scratch_index(value, size, node))
-        if all_lit and _known_shape(lst.shape):
+        numbers = [value.data for value in values if value.kind == "lit" and _is_number(value.data)]
+        if len(numbers) == rank and _known_shape(lst.shape):
             self._check_axis_bounds(lst, numbers, node)
-            if not runtime:
-                return Value("lit", _fold_flat_index(lst.shape, [item.data for item in converted]))
-        return self._flat_index_blocks(lst.shape, converted, node, lst if runtime else None)
+        # (row * columns + column) + 1. Each size is read once, and only where the index uses it.
+        position = Value("lit", 0)
+        for dim, value in enumerate(values):
+            positive = self._never_negative(exprs[dim], value)
+            wraps = _index_needs_length(value) and not positive
+            scales = not (position.kind == "lit" and position.data == 0)
+            size = 0
+            if wraps or scales:
+                size = self._shape_size(lst, dim, node, reads=wraps + scales) if lst.ident is not None else lst.shape[dim]
+            if positive:
+                axis = self._kept(value, node)
+            else:
+                axis = self._minus_one(self._python_to_scratch_index(value, size, node), node)
+            if scales:
+                scale = Value("lit", size) if isinstance(size, int) else size
+                position = self._combine_numbers(ast.Mult(), position, scale, node)
+            position = self._sum(position, axis, node)
+        return self._plus_one(position, node)
 
-    def _flat_index_blocks(self, shape, values, node, lst=None):
-        acc = values[0]
-        for dim in range(1, len(values)):
-            size = self._shape_size(lst, dim, node) if lst is not None else Value("lit", shape[dim])
-            shifted = self._binary("operator_subtract", "number", "NUM1", acc, "NUM2", Value("lit", 1), False, node)
-            scaled = self._binary("operator_multiply", "number", "NUM1", shifted, "NUM2", size, False, node)
-            acc = self._binary("operator_add", "number", "NUM1", scaled, "NUM2", values[dim], False, node)
-        return acc
+    def _never_negative(self, expr, value):
+        """--fast can see that this index is a number from 0 up, so it needs no check for counting from the end."""
+        return self.plan is not None and value.kind != "lit" and self.plan.never_negative(expr, self._plan_fn)
+
+    def _kept(self, value, node):
+        """value, or a copy made now when a call later in the statement could change it."""
+        return value if self._can_wait(node) else self._copied(value, node)
 
     def _check_axis_bounds(self, lst, numbers, node):
         for axis, (size, number) in enumerate(zip(lst.shape, numbers), start=1):
@@ -5246,6 +5619,8 @@ class Target:
             self._error(call, f"pass at most {_KW_LIMIT} extra keywords")
         values = []
         for param in user_params:
+            if getattr(param, "alias", None) is not None:
+                continue
             if param.name in bound:
                 values.append(self._passed_ref(param, bound[param.name], call))
             elif param.default is not NO_DEFAULT:
@@ -5342,14 +5717,78 @@ class Target:
         block = self._new_block(opcode)
         self._apply_boolean(block, "OPERAND1", left, node)
         self._apply_boolean(block, "OPERAND2", right, node)
-        return Value("block", block, True)
+        result = Value("block", block, True)
+        result.pair = (opcode, left, right)
+        return result
 
     def _not_value(self, value, node):
         if value.kind == "lit" and isinstance(value.data, bool):
             return Value("lit", not value.data, True)
+        inverse = getattr(value, "inverse", None)
+        if inverse is not None and self._unused(value):
+            self._take_back(value, "OPERAND", inverse)
+            return inverse
+        pair = getattr(value, "pair", None)
+        if pair is not None and self._unused(value) and any(getattr(side, "inverse", None) for side in pair[1:]):
+            # not (a and not b) is (not a or b), with fewer blocks.
+            inputs = self.blocks.pop(value.data)["inputs"]
+            for name, side in zip(("OPERAND1", "OPERAND2"), pair[1:]):
+                if side.kind == "block":
+                    self.blocks[side.data]["parent"] = None
+                else:
+                    self._discard(inputs[name][1])
+            other = "operator_or" if pair[0] == "operator_and" else "operator_and"
+            return self._boolean_pair(other, self._not_value(pair[1], node), self._not_value(pair[2], node), node)
         block = self._new_block("operator_not")
         self._apply_boolean(block, "OPERAND", value, node)
-        return Value("block", block, True)
+        result = Value("block", block, True)
+        result.inverse = value
+        return result
+
+    def _unused(self, value):
+        """The block is still loose: no other block holds it."""
+        return value.data in self.blocks and self.blocks[value.data]["parent"] is None
+
+    def _take_back(self, value, slot, kept):
+        """Remove a block that was only wrapped around kept. Nothing uses the block yet."""
+        inner = self.blocks.pop(value.data)["inputs"][slot][1]
+        if kept.kind == "block":
+            self.blocks[inner]["parent"] = None
+        else:
+            self._discard(inner)
+
+    def _discard(self, block_id):
+        block = self.blocks.pop(block_id, None) if isinstance(block_id, str) else None
+        if block is not None:
+            for entry in block["inputs"].values():
+                for item in entry[1:]:
+                    self._discard(item)
+
+    def _plus_one(self, base, node):
+        """The Scratch index of a Python index."""
+        return self._moved(base, 1, node)
+
+    def _minus_one(self, index, node):
+        """The Python index of a Scratch index."""
+        return self._moved(index, -1, node)
+
+    def _moved(self, index, step, node):
+        """index + step, as one block at most: (i + 1) + 1 is i + 2, and (i - 1) + 1 is i."""
+        if index.kind == "lit" and _is_number(index.data):
+            return Value("lit", index.data + step)
+        added = getattr(index, "added", None)
+        if added is not None and self._unused(index):
+            self._take_back(index, "NUM1", added[0])
+            index, step = added[0], added[1] + step
+        if step == 0:
+            return index
+        return self._combine_numbers(ast.Add() if step > 0 else ast.Sub(), index, Value("lit", abs(step)), node)
+
+    def _sum(self, left, right, node):
+        for value, other in ((left, right), (right, left)):
+            if value.kind == "lit" and value.data == 0:
+                return other
+        return self._combine_numbers(ast.Add(), left, right, node)
 
     def _apply_boolean(self, block, scratch_name, value, node):
         if value.kind == "lit" and isinstance(value.data, bool):
@@ -5788,34 +6227,37 @@ class Target:
         return self._item_value(mapping.values, self._item_number(mapping.keys, key, node), node)
 
     def _dict_upsert(self, mapping, key_node, value_node, node):
-        key = self._compile_expr(key_node)
         value = self._compile_expr(value_node)
+        key = self._compile_expr(key_node)
         return self._dict_upsert_values(mapping, key, value, node)
 
     def _dict_upsert_values(self, mapping, key, value, node):
         heads, key = self._pin_value(key, node)
         more, value = self._pin_value(value, node)
         heads.extend(more)
-        setup, cond = self._query_contains(mapping.keys, key, node)
-        heads.extend(setup)
-        found, index = self._query_index(mapping.keys, key, node)
+        found, index = self._pinned_index(mapping.keys, key, node)
         heads.extend(found)
-        yes = self._replace_item(mapping.values, index, value, node)
-        add_key = self._add_item(mapping.keys, key, node)
-        add_value = self._add_item(mapping.values, value, node)
-        block = self._new_block("control_if_else")
-        self._apply_boolean(block, "CONDITION", cond, node)
-        self._link([yes], block)
-        self.blocks[block]["inputs"]["SUBSTACK"] = [2, yes]
-        self._link([add_key, add_value], block)
-        self.blocks[block]["inputs"]["SUBSTACK2"] = [2, add_key]
-        heads.append(block)
+        yes = [self._replace_item(mapping.values, index, value, node)]
+        no = [self._add_item(mapping.keys, key, node), self._add_item(mapping.values, value, node)]
+        heads.append(self._if_else(self._is_found(index, node), yes, no, node))
         return heads
+
+    def _pinned_index(self, lst, item, node):
+        """The Scratch index of an item, or 0, kept in a variable. The search runs once however often it is used."""
+        heads, index = self._query_index(lst, item, node)
+        more, index = self._pin_value(index, node)
+        return heads + more, index
+
+    def _is_found(self, index, node):
+        return self._binary("operator_gt", "text", "OPERAND1", index, "OPERAND2", Value("lit", 0), True, node)
 
     def _dict_aug(self, mapping, key_node, stmt):
         key = self._compile_expr(key_node)
         heads, key = self._pin_value(key, stmt)
         current = self._item_value(mapping.values, self._item_number(mapping.keys, key, stmt), stmt)
+        if id(stmt.target) in self._early:
+            self._hoist(heads)
+            heads, current = [], self._copied(current, stmt)
         value = self._compile_expr(stmt.value)
         total = self._combine(stmt.op, current, value, stmt)
         heads.extend(self._dict_upsert_values(mapping, key, total, stmt))
@@ -5969,7 +6411,8 @@ class Target:
                 list_names[existing_name] = "list"
         payload = self._call_payload(owner, set()) if isinstance(owner, ast.FunctionDef) else None
         assigned, explicit, nonlocals = _scan_bindings(stmts, list_names, payload)
-        frame = {param.name: param for param in params}
+        frame = Frame({param.name: param for param in params})
+        frame.reads = _count_reads(stmts)
         inits = []
         for name in nonlocals:
             if name in explicit:
@@ -5983,7 +6426,9 @@ class Target:
                 self._error(owner, f"global {name} needs a sprite variable. Declare {name} above the function")
         for param in params:
             carries = getattr(param, "carries", None)
-            if carries == "list":
+            if getattr(param, "alias", None) is not None:
+                frame[param.name] = self.symbols[param.alias]
+            elif carries == "list":
                 rank = _grid_rank(owner, param.name) if isinstance(owner, (ast.FunctionDef, ast.Lambda)) else 0
                 param.grid_rank = rank
                 frame[param.name] = self._bind_ref_list(
@@ -6019,7 +6464,13 @@ class Target:
             if existing is not None and not isinstance(existing, Proc):
                 self._error(owner, f"{name} is a sprite variable. Write global {name} inside the function before changing it")
             scratch = f"{qual} {name}"
-            if kind == "var":
+            empty = {"list": [], "tuple": FrozenList(), "set": UniqueList(), "dict": DictLiteral([])}.get(kind)
+            direct = empty is not None and self.frame_arg is None and self._bind_direct(name, empty, owner, owner, scratch)
+            if direct:
+                if isinstance(direct, Lst):
+                    direct.shape = tuple(self.plan.shape_of(name, owner))
+                frame[name] = direct
+            elif kind == "var":
                 frame[name] = self._bind_var(None, scratch, 0, False, False, owner, keep_local=True)
             elif kind == "dict":
                 frame[name] = self._bind_dict(None, scratch, [], False, False, owner, local=True)
@@ -6035,7 +6486,10 @@ class Target:
         # A parameter used from a nested function has to be a real variable.
         # The framed path already copies every parameter; a lean block does too,
         # so a nested read or nonlocal still sees this call's value.
-        if self.frame_arg is not None or (self.project.lean and self.current_proc is not None):
+        copies = self.frame_arg is not None or (self.project.lean and self.current_proc is not None)
+        if self.project.fast and self.frame_arg is None and not _holds_functions(stmts):
+            copies = False  # nothing assigns these, and no nested function reads them
+        if copies:
             for param in params:
                 if isinstance(frame.get(param.name), Arg):
                     var = self._bind_var(None, f"{qual} {param.name}", 0, False, False, owner, keep_local=True)
@@ -6120,6 +6574,9 @@ class Target:
         br = f".br{number}"
         co = f".co{number}"
         setup, test, body, bumps = self._loop_parts(stmt, number)
+        settled = None if _direct_raise(stmt.body) else self._settle(body)
+        if settled is not None:
+            return self._settled_loop(stmt, br, setup, test, settled, bumps, loops, tries), []
         inner, _flags = self._lower_flow(body, loops + [(br, co)], tries)
         wrapped = [self._assign_name(co, self._const(0, stmt), stmt)] + inner
         for bump in bumps:
@@ -6133,6 +6590,88 @@ class Target:
             loop,
         ]
         return pieces, flags
+
+    def _settle(self, stmts):
+        """The same pass of a loop with nothing left to skip after a break or continue. None if it cannot be written so.
+
+        if done: break, with more below it, becomes if done: break, else: the rest.
+        """
+        out = []
+        for index, stmt in enumerate(stmts):
+            if isinstance(stmt, (ast.Break, ast.Continue)):
+                return [*out, stmt]
+            if not _direct_break([stmt]):
+                out.append(stmt)
+                continue
+            if not isinstance(stmt, ast.If):
+                return None  # inside a try or a with
+            body, orelse, rest = stmt.body, stmt.orelse, stmts[index + 1:]
+            if rest and _always_jumps(body):
+                orelse = [*orelse, *rest]
+            elif rest and _always_jumps(orelse):
+                body = [*body, *rest]
+            elif rest:
+                return None
+            body, orelse = self._settle(body), self._settle(orelse)
+            if body is None or orelse is None:
+                return None
+            return [*out, self._make_if(stmt.test, body, orelse, stmt)]
+        return out
+
+    def _settled_loop(self, stmt, br, setup, test, body, bumps, loops, tries):
+        """A loop whose breaks have nothing after them. A break that comes first is part of the loop's own test."""
+        always = isinstance(test, ast.Constant) and test.value is True
+        while body and isinstance(body[-1], ast.If):
+            *before, last = body
+            if _is_break(last.body):
+                leave, stay, rest = last.test, self._negate(last.test, stmt), last.orelse
+            elif _is_break(last.orelse):
+                leave, stay, rest = last.test, last.test, last.body
+            else:
+                break
+            if before:
+                # while True: a, if done: break, b    is    a, while not done: b, a
+                proc = self.current_proc
+                if not (self.project.fast and always and not bumps and proc is not None and proc.warp):
+                    break
+                if _count_breaks(body) != 1 or _holds_functions(before) or sum(1 for item in before for _ in ast.walk(item)) > 120:
+                    break
+                setup = [*setup, *before]
+                rest = [*self._drop_jumps(rest, br), *copy.deepcopy(before)]
+            elif not always and not _reads_only(leave):
+                break
+            test = stay if always else self._mark(ast.BoolOp(op=ast.And(), values=[test, stay]), stmt)
+            always = False
+            body = rest
+            if before:
+                break
+        head = []
+        if _count_breaks(body):
+            head = [self._assign_name(br, self._const(0, stmt), stmt)]
+            going = self._compare_name(br, ast.NotEq(), self._const(1, stmt), stmt)
+            test = going if always else self._mark(ast.BoolOp(op=ast.And(), values=[going, test]), stmt)
+        inner, _flags = self._lower_flow(self._drop_jumps(body, br), loops, tries)
+        first, _flags = self._lower_flow(setup, loops, tries)
+        # The counters are Kitty's own, so counting once more after a break changes nothing.
+        return [*head, *first, self._make_while(test, [*inner, *bumps] or [self._pass(stmt)], stmt)]
+
+    def _drop_jumps(self, stmts, br):
+        """A settled continue has nothing to skip, and a settled break only has to stop the next pass."""
+        out = []
+        for stmt in stmts:
+            if isinstance(stmt, ast.Continue):
+                continue
+            if isinstance(stmt, ast.Break):
+                out.append(self._assign_name(br, self._const(1, stmt), stmt))
+            elif isinstance(stmt, ast.If) and _direct_break([stmt]):
+                body, orelse = self._drop_jumps(stmt.body, br), self._drop_jumps(stmt.orelse, br)
+                if body or not orelse:
+                    out.append(self._make_if(stmt.test, body or [self._pass(stmt)], orelse, stmt))
+                else:
+                    out.append(self._make_if(self._negate(stmt.test, stmt), orelse, [], stmt))
+            else:
+                out.append(stmt)
+        return out
 
     def _loop_parts(self, stmt, number):
         if isinstance(stmt, ast.For):
@@ -6375,16 +6914,20 @@ class Target:
                 raise CompileError("use this inside a script")
             self.hoist_stack[-1].extend(heads)
 
-    def _if_else(self, cond, yes, no, node):
-        block = self._new_block("control_if_else" if no else "control_if")
+    def _if_else(self, cond, yes, no, node, keep_else=False):
+        inverse = getattr(cond, "inverse", None)
+        if yes and no and inverse is not None and self._unused(cond):
+            # if not (a < b) ... else ... is the same two branches the other way round, with one block less.
+            self._take_back(cond, "OPERAND", inverse)
+            cond, yes, no = inverse, no, yes
+        block = self._new_block("control_if_else" if no or keep_else else "control_if")
         self._apply_boolean(block, "CONDITION", cond, node)
         self._link(yes, block)
         if yes:
             self.blocks[block]["inputs"]["SUBSTACK"] = [2, yes[0]]
         if no:
             self._link(no, block)
-            if no:
-                self.blocks[block]["inputs"]["SUBSTACK2"] = [2, no[0]]
+            self.blocks[block]["inputs"]["SUBSTACK2"] = [2, no[0]]
         return block
 
     def _repeat_until_block(self, condition, body, node):
@@ -6439,18 +6982,20 @@ class Target:
         return self._dynamic_index(value, length, node)
 
     def _dynamic_index(self, value, length, node):
+        """The Scratch index of a Python index that may be below 0, as i + (i < 0) * length + 1."""
         if not self.hoist_stack:
             self._error(node, "use this index inside a script")
         heads, pinned = self._pin_value(value, node)
+        self._hoist(heads)
         length_value = Value("lit", length) if isinstance(length, int) else length
-        temp = self._hidden_var(node)
         negative = self._binary("operator_lt", "text", "OPERAND1", pinned, "OPERAND2", Value("lit", 0), True, node)
-        plus = self._binary("operator_add", "number", "NUM1", pinned, "NUM2", Value("lit", 1), False, node)
-        shifted = self._binary("operator_add", "number", "NUM1", length_value, "NUM2", pinned, False, node)
-        wrapped = self._binary("operator_add", "number", "NUM1", shifted, "NUM2", Value("lit", 1), False, node)
-        block = self._if_else(negative, [self._store_value(temp, wrapped, node)], [self._store_value(temp, plus, node)], node)
-        self._hoist(heads + [block])
-        return Value("var", temp)
+        wrap = self._binary("operator_multiply", "number", "NUM1", negative, "NUM2", length_value, False, node)
+        base = self._binary("operator_add", "number", "NUM1", pinned, "NUM2", wrap, False, node)
+        if not self._can_wait(node):
+            kept = self._hidden_var(node)
+            self._hoist([self._store_value(kept, base, node)])
+            base = Value("var", kept)
+        return self._plus_one(base, node)
 
     def _shift_index_args(self, spec, values, call):
         list_symbol = None
@@ -6478,6 +7023,8 @@ class Target:
 
     def _text_index(self, text, expr, node):
         value = self._compile_expr(expr)
+        if self._never_negative(expr, value):
+            return self._letter_at(text, self._plus_one(self._kept(value, node), node), node)
         length = self._text_length(text, node) if _index_needs_length(value) else 0
         return self._letter_at(text, self._python_to_scratch_index(value, length, node), node)
 
@@ -6508,8 +7055,7 @@ class Target:
 
     def _slice_list(self, dest, src, sl, node):
         def emit(cursor):
-            scratch = self._binary("operator_add", "number", "NUM1", Value("var", cursor), "NUM2", Value("lit", 1), False, node)
-            return [self._add_item(dest, self._item_value(src, scratch, node), node)]
+            return [self._add_item(dest, self._item_value(src, self._plus_one(Value("var", cursor), node), node), node)]
         return self._slice_loop(self._length_of(src), sl, node, emit)
 
     def _slice_text(self, dest, text, sl, node):
@@ -6541,18 +7087,20 @@ class Target:
         bound_heads, stop = self._slice_bound(sl.upper, length, stop_default, node)
         heads.extend(bound_heads)
         if step > 0:
-            bound_heads, start = self._extreme(start, Value("lit", 0), node, high=True)
-            heads.extend(bound_heads)
-            bound_heads, stop = self._extreme(stop, length, node, high=False)
-            heads.extend(bound_heads)
+            if start.kind != "lit":
+                bound_heads, start = self._extreme(start, Value("lit", 0), node, high=True)
+                heads.extend(bound_heads)
+            if stop is not length:
+                bound_heads, stop = self._extreme(stop, length, node, high=False)
+                heads.extend(bound_heads)
         more, start = self._pin_value(start, node)
         heads.extend(more)
         more, stop = self._pin_value(stop, node)
         heads.extend(more)
         cursor = self._hidden_var(node)
         heads.append(self._store_value(cursor, start, node))
-        inside = self._in_range(cursor, length, node)
-        body = [self._if_else(inside, emit(cursor), [], node)]
+        # Counting up, every position between the two ends is in the list.
+        body = emit(cursor) if step > 0 else [self._if_else(self._in_range(cursor, length, node), emit(cursor), [], node)]
         body.append(self._change_var(cursor, Value("lit", step), node))
         if step > 0:
             done = self._not_value(self._binary("operator_lt", "text", "OPERAND1", Value("var", cursor), "OPERAND2", stop, True, node), node)
@@ -6604,7 +7152,7 @@ class Target:
             if proc is not None and proc.returns and len(proc.results) > 1:
                 if len(proc.results) != len(names):
                     self._error(stmt, f"unpack {len(proc.results)} values")
-                outputs = self._emit_returning_call(proc, value)
+                outputs = self._emit_returning_call(proc, value, direct=True)
                 heads = []
                 for name, var in zip(names, outputs):
                     heads.extend(self._assign_existing(name, Value("var", var), stmt))
@@ -6693,8 +7241,7 @@ class Target:
     def _emit_list_result(self, proc, call):
         values = self._bind_proc_args(proc, call)
         plain = self._fresh_id(call)
-        self._make_ref_stub(proc, plain, proc.result_list, "list", call)
-        self.hoist_stack[-1].append(self._call_block(self._list_stub, values, call))
+        self._call_for_ref(proc, values, plain, proc.result_list, "list", call)
         view = self._hold_id(plain, "list", call)
         if proc.result_list is not None and proc.result_list.shape:
             view.shape = proc.result_list.shape
@@ -6703,8 +7250,7 @@ class Target:
     def _emit_dict_result(self, proc, call):
         values = self._bind_proc_args(proc, call)
         plain = self._fresh_id(call)
-        self._make_ref_stub(proc, plain, proc.result_dict, "dict", call)
-        self.hoist_stack[-1].append(self._call_block(self._list_stub, values, call))
+        self._call_for_ref(proc, values, plain, proc.result_dict, "dict", call)
         return self._hold_id(plain, "dict", call)
 
     def _fresh_id(self, node):
@@ -6741,32 +7287,16 @@ class Target:
             self.ephemeral_stack[-1].append(mapping)
         return mapping
 
-    def _make_ref_stub(self, proc, plain, source, kind, node):
-        self._stub_n += 1
-        number = self._stub_n
-        params = []
-        for index, param in enumerate(proc.params):
-            copied = Arg(param.name, f"s{number}_{index}", param.boolean)
-            copied.default = param.default
-            params.append(copied)
-        label = f".use {number}"
-        stub = Proc(label, params, proc.warp, self._proccode(label, params))
-        saved = self.frame_arg
-        self.frame_arg = None
-        try:
-            heap = self.heaps[kind]
-            call = self._call_block(proc, [Value("arg", param) for param in params], node)
-            body = [
-                self._call_block(heap["ops"]["decref"], [Value("var", plain)], node),
-                self._store_value(plain, Value("lit", 0), node),
-                call,
-                self._call_block(heap["ops"]["incref"], [Value("var", source.ident)], node),
-                self._store_value(plain, Value("var", source.ident), node),
-            ]
-            self._define_stack(stub, body, node)
-        finally:
-            self.frame_arg = saved
-        self._list_stub = stub
+    def _call_for_ref(self, proc, values, plain, source, kind, node):
+        """Call a custom block that returns a list or dictionary, and hold on to what it returned."""
+        ops = self.heaps[kind]["ops"]
+        self.hoist_stack[-1].extend([
+            self._call_block(ops["decref"], [Value("var", plain)], node),
+            self._store_value(plain, Value("lit", 0), node),
+            self._call_block(proc, values, node),
+            self._call_block(ops["incref"], [Value("var", source.ident)], node),
+            self._store_value(plain, Value("var", source.ident), node),
+        ])
 
     def _assign_sequence(self, name, value, stmt):
         symbol = self._lookup(name)
@@ -6830,6 +7360,11 @@ class Target:
             return heads
         if isinstance(node, (ast.ListComp, ast.SetComp)):
             return self._comp_into(lst, node)
+        repeated = _repeated_list(node)
+        if repeated is not None:
+            items, count = repeated
+            times = self._compile_expr(count)
+            return [self._repeat_block(times, self._write_items(lst, items, owner), owner)]
         if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
             base = self._compile_expr(node.value)
             if base.kind != "list":
@@ -6862,12 +7397,12 @@ class Target:
         if dest.unique:
             return self._walk_list(
                 src,
-                lambda index: self._add_unique(dest, self._item_value(src, Value("var", index), node), node),
+                lambda index: self._add_unique(dest, self._item_value(src, index(), node), node),
                 node,
             )
         return self._walk_list(
             src,
-            lambda index: [self._add_item(dest, self._item_value(src, Value("var", index), node), node)],
+            lambda index: [self._add_item(dest, self._item_value(src, index(), node), node)],
             node,
         )
 
@@ -6944,11 +7479,9 @@ class Target:
 
     def _discard_item(self, lst, item, node):
         heads, item = self._pin_value(item, node)
-        setup, flag = self._query_contains(lst, item, node)
-        heads.extend(setup)
-        found, index = self._query_index(lst, item, node)
+        found, index = self._pinned_index(lst, item, node)
         heads.extend(found)
-        heads.append(self._if_else(flag, [self._delete_at(lst, index, node)], [], node))
+        heads.append(self._if_else(self._is_found(index, node), [self._delete_at(lst, index, node)], [], node))
         return heads
 
     def _query_contains(self, lst, item, node):
@@ -7407,7 +7940,32 @@ def _expr_sequence_kind(node):
         return {"list": "list", "tuple": "tuple", "set": "set"}[node.func.id]
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "split":
         return "list"
+    if _repeated_list(node) is not None:
+        return "list"
     return None
+
+
+def _constant_choices(op, node):
+    """The items of x in (1, 2, 3) when they are all numbers and text, or None."""
+    if not isinstance(op, (ast.In, ast.NotIn)) or not isinstance(node, (ast.List, ast.Tuple, ast.Set)) or not node.elts:
+        return None
+    items = [_constant(item) for item in node.elts]
+    if any(isinstance(item, bool) or not isinstance(item, (int, float, str)) for item in items):
+        return None
+    return items
+
+
+def _holds_functions(stmts):
+    return any(isinstance(node, (ast.FunctionDef, ast.Lambda)) for stmt in stmts for node in ast.walk(stmt))
+
+
+def _count_reads(stmts):
+    reads = {}
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                reads[node.id] = reads.get(node.id, 0) + 1
+    return reads
 
 
 def _target_names(target):
@@ -7630,6 +8188,42 @@ def _direct_break(stmts):
     return _direct_nodes(stmts, (ast.Break, ast.Continue), False, True)
 
 
+def _is_break(stmts):
+    return len(stmts) == 1 and isinstance(stmts[0], ast.Break)
+
+
+def _always_jumps(stmts):
+    """These statements always end in break or continue."""
+    if not stmts:
+        return False
+    last = stmts[-1]
+    if isinstance(last, ast.If):
+        return _always_jumps(last.body) and _always_jumps(last.orelse)
+    return isinstance(last, (ast.Break, ast.Continue))
+
+
+def _count_breaks(stmts):
+    """The breaks of this loop, not counting those of the loops inside it."""
+    found = 0
+    for stmt in stmts:
+        if isinstance(stmt, ast.Break):
+            found += 1
+        elif isinstance(stmt, ast.If):
+            found += _count_breaks(stmt.body) + _count_breaks(stmt.orelse)
+    return found
+
+
+def _reads_only(node):
+    """Working this out once more than Python does cannot change anything."""
+    for item in ast.walk(node):
+        if isinstance(item, ast.Call):
+            func = item.func
+            known = isinstance(func, ast.Name) and func.id in {"len", "abs", "int", "float", "str", "round"}
+            if not known and not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "kitty"):
+                return False
+    return True
+
+
 def _direct_raise(stmts):
     return _direct_nodes(stmts, (ast.Raise,), True, False)
 
@@ -7829,13 +8423,6 @@ def _index_path(path):
     return "[" + "][".join(str(index) for index in path) + "]"
 
 
-def _fold_flat_index(shape, numbers):
-    acc = numbers[0]
-    for dim in range(1, len(numbers)):
-        acc = (acc - 1) * shape[dim] + numbers[dim]
-    return acc
-
-
 def _constant(node):
     if isinstance(node, ast.Constant):
         if isinstance(node.value, (bool, int, float, str)):
@@ -7859,7 +8446,63 @@ def _constant(node):
         return items
     if isinstance(node, ast.Dict):
         return _dict_from(node, _constant)
+    repeated = _repeated_list(node)
+    if repeated is not None:
+        items, count = repeated[0], _constant(repeated[1])
+        items = _constant(items)
+        if items is _NOT_CONSTANT or not isinstance(count, int) or isinstance(count, bool):
+            return _NOT_CONSTANT
+        if any(isinstance(item, list) for item in items):
+            raise ValueError("every row would be the same list. Write [[0] * 8 for _ in range(8)]")
+        return items * max(count, 0)
+    rows = _repeated_rows(node)
+    if rows is not None:
+        row, count = _constant(rows[0]), _constant(rows[1])
+        if row is _NOT_CONSTANT or not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            return _NOT_CONSTANT
+        return [row] * count
     return _NOT_CONSTANT
+
+
+def _name_key(node):
+    """score is "score", and self.score is ".score"."""
+    if isinstance(node, ast.Name):
+        return node.id
+    return "." + node.attr if isinstance(node.value, ast.Name) else None
+
+
+def _stores_and_calls(fn):
+    """(outside variables that a function gives a new value, names of the functions it calls)."""
+    stored, called, outside = set(), set(), set()
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            outside.update(node.names)
+        elif isinstance(node, (ast.Name, ast.Attribute)) and not isinstance(node.ctx, ast.Load):
+            stored.add(_name_key(node))
+        elif isinstance(node, ast.Call):
+            called.add(getattr(node.func, "attr", getattr(node.func, "id", None)))
+    return {key for key in stored if key and (key[0] == "." or key in outside)}, called
+
+
+def _repeated_list(node):
+    """The list and the count of [0] * 1024, or None."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        for items, count in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(items, ast.List) and not isinstance(count, ast.List):
+                return items, count
+    return None
+
+
+def _repeated_rows(node):
+    """The row and the count of [[0] * 8 for _ in range(8)], or None."""
+    if not isinstance(node, ast.ListComp) or len(node.generators) != 1:
+        return None
+    loop = node.generators[0]
+    if loop.ifs or not _plain_call(loop.iter, "range") or len(loop.iter.args) != 1:
+        return None
+    if not isinstance(node.elt, (ast.List, ast.ListComp)) and _repeated_list(node.elt) is None:
+        return None
+    return node.elt, loop.iter.args[0]
 
 
 def _constant_items(elts):
@@ -8184,12 +8827,14 @@ def main(argv=None):
                         help="with --lean, allow custom blocks that call themselves")
     parser.add_argument("--pause", action="store_true",
                         help="with --lean, allow custom blocks that wait")
+    parser.add_argument("--fast", "-fast", action="store_true",
+                        help="rewrite the script to run fewer blocks (includes --lean --recursion --pause)")
     args = parser.parse_args(argv)
     warnings = []
     try:
         destination = comp(
             args.scripts, args.output, warnings,
-            lean=args.lean, recursion=args.recursion, pause=args.pause,
+            lean=args.lean, recursion=args.recursion, pause=args.pause, fast=args.fast,
         )
     except CompileError as exc:
         print(exc, file=sys.stderr)

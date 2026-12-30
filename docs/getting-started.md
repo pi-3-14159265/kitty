@@ -135,6 +135,7 @@ kitty build folder/
 - `--lean`: custom blocks that never wait and never call themselves become one Scratch procedure, and ids are short. See [Lean builds](lean.md).
 - `--recursion`: with `--lean`, blocks that call themselves keep a private copy of their variables.
 - `--pause`: with `--lean`, blocks that wait keep a private copy of their variables.
+- `--fast`: the project is rewritten to run fewer blocks. It includes the three flags above. See [Fast builds](fast.md).
 
 A full game uses all three:
 
@@ -145,7 +146,7 @@ kitty build folder/ --lean --recursion --pause -o game.sb3
 `--recursion` and `--pause` are errors without `--lean`. Without those two flags, `--lean` stops if any custom block waits or calls itself.
 
 The directory list does not search subfolders. It skips `comp.py`,
-`kitty.py`, and `decomp.py`.
+`kitty.py`, `kitty_fast.py`, and `decomp.py`.
 
 If there are no eligible Python files, the compiler stops with an error.
 If no stage is provided, Kitty creates a white `backdrop1` stage.

@@ -26,7 +26,7 @@ kitty-build = "comp:main"
 kitty-decomp = "decomp:main"
 
 [tool.setuptools]
-py-modules = ["kitty", "comp", "decomp", "cli"]
+py-modules = ["kitty", "comp", "kitty_fast", "decomp", "cli"]
 # The vendor folders hold no Python, but setuptools needs them listed to ship their files.
 packages = ["kitty_player", "kitty_player.vendor", "kitty_player.vendor.chunks", "kitty_player.vendor.licenses"]
 

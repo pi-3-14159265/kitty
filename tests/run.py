@@ -6,8 +6,8 @@ then run the suite on Scratch.
 
 The last step builds tests/project into tests/suite.sb3, decompiles that with
 kitty decomp, builds the decompiled Python again, and runs both projects in
-Scratch's engine (kitty run's player) in a browser. Each must finish with
-failed 0. A headless Microsoft Edge, Google Chrome, or Chromium runs it with
+Scratch's engine (kitty run's player) in a browser, then a --lean build and a
+--fast build. Each must finish with failed 0. A headless Microsoft Edge, Google Chrome, or Chromium runs it with
 no window; without one, your default browser opens the page. --no-scratch
 skips this step.
 """
@@ -1147,8 +1147,101 @@ def run_on_scratch(sb3, timeout=180):
         shutil.rmtree(profile, ignore_errors=True)
 
 
+def _depth(blocks, block_id):
+    """How many if / else blocks sit inside each other, starting from this stack."""
+    deepest, waiting = 0, [(block_id, 0)]
+    while waiting:
+        block_id, depth = waiting.pop()
+        while block_id is not None:
+            block = blocks[block_id]
+            inside = depth + block["opcode"].startswith("control_if")
+            deepest = max(deepest, inside)
+            waiting.extend((item[1], inside) for name, item in block["inputs"].items() if name.startswith("SUBSTACK") and item[1])
+            block_id = block["next"]
+    return deepest
+
+
+def compile_fast():
+    """--fast writes small functions out where they are called, keeps plain lists, and never fails a build."""
+    import kitty_fast
+
+    failures = []
+    if TMP.exists():
+        shutil.rmtree(TMP)
+    TMP.mkdir()
+    try:
+        script = TMP / "cat.py"
+        cases = "".join(f"    {'elif' if op else 'if'} op == {op}:\n        acc = (acc * 3 + {op}) % 256\n" for op in range(200))
+        script.write_text(
+            "import kitty\nSIZE = 16\nmemory = [0] * SIZE\nacc = 0\npc = 0\n"
+            "def fetch():\n    global pc\n    value = memory[pc % SIZE]\n    pc += 1\n    return value\n"
+            "def step():\n    global acc\n    op = fetch()\n" + cases +
+            "def factorial(n):\n    if n < 2:\n        return 1\n    return n * factorial(n - 1)\n"
+            "def nap(n):\n    kitty.wait(0.1)\n    kitty.say(n)\n    kitty.wait(n)\n    kitty.say(n + 1)\n"
+            "def climb():\n    n = 0\n    while True:\n        n += 1\n        if n > 3:\n            break\n        kitty.move(n)\n"
+            "@kitty.when_key('space')\ndef tired():\n    nap(2)\n    nap(acc)\n"
+            "@kitty.green_flag\ndef go():\n    for i in range(40):\n        step()\n    climb()\n    kitty.say(factorial(5))\n",
+            encoding="utf-8",
+        )
+        notes = []
+        fast = _project_json(comp(script, TMP / "fast.sb3", notes, fast=True))
+        if notes:
+            failures.append(f"fast: {notes}")
+        cat = next(target for target in fast["targets"] if target["name"] == "cat")
+        codes = _proccodes(fast)
+        if any(code.startswith(("fetch", "step")) for code in codes):
+            failures.append(f"fast: a function called from one place is still a custom block ({codes})")
+        if not any(code.startswith("factorial run") for code in codes):
+            failures.append(f"fast: factorial lost its frame ({codes})")
+        if not any(code.startswith("nap run") for code in codes):
+            failures.append(f"fast: a block that waits lost its frame ({codes})")
+        lists = {item[0]: item[1] for item in cat["lists"].values()}
+        if lists.get("memory") != [0] * 16 or ".objects" in lists:
+            failures.append(f"fast: memory is not a plain Scratch list ({list(lists)})")
+        if any(item[0].startswith((".br", ".co")) for item in cat["variables"].values()):
+            failures.append("fast: while True with a break is not one repeat until")
+        deepest = max(_depth(cat["blocks"], key) for key, block in cat["blocks"].items() if isinstance(block, dict) and block["topLevel"])
+        if not 7 <= deepest <= 10:
+            failures.append(f"fast: 200 cases take {deepest} questions, expected about 8")
+        # A chain of 200 is deeper than Python allows by default. Every build must take it.
+        limit = sys.getrecursionlimit()
+        comp(script, TMP / "normal.sb3")
+        if sys.getrecursionlimit() != limit:
+            failures.append("fast: a build left Python's recursion limit changed")
+
+        for flag in ("--fast", "-fast"):
+            output = TMP / f"cli{flag}.sb3"
+            if cli.main(["build", str(script), flag, "-o", str(output)]) != 0 or not output.is_file():
+                failures.append(f"fast: kitty build {flag} failed")
+            elif any(code.startswith("step") for code in _proccodes(_project_json(output))):
+                failures.append(f"fast: kitty build {flag} was not a fast build")
+
+        # A mistake in the rewriting must not cost the user the project, and their own mistake is still reported.
+        optimize = kitty_fast.optimize
+        kitty_fast.optimize = lambda *args, **options: 1 / 0
+        try:
+            notes = []
+            comp(script, TMP / "fallback.sb3", notes, fast=True)
+            if not any("--fast could not speed this project up" in note for note in notes):
+                failures.append(f"fast: no note about the lean build it fell back to ({notes})")
+        finally:
+            kitty_fast.optimize = optimize
+        script.write_text("import kitty\n@kitty.green_flag\ndef go():\n    kitty.not_a_block()\n", encoding="utf-8")
+        try:
+            comp(script, TMP / "wrong.sb3", fast=True)
+            failures.append("fast: an unknown block compiled")
+        except CompileError as exc:
+            if "unknown Scratch block" not in str(exc):
+                failures.append(f"fast: {exc}")
+    except CompileError as exc:
+        failures.append(f"fast: {exc}")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    return failures
+
+
 def run_suites_on_scratch():
-    """Build, decompile, build again, and run both suites on Scratch. Each must end with failed 0."""
+    """Build, decompile, build again, and run each suite on Scratch. Each must end with failed 0."""
     import decomp
 
     if "--no-scratch" in sys.argv:
@@ -1163,7 +1256,10 @@ def run_suites_on_scratch():
         decomp.decomp(SUITE, folder)
         rebuilt = comp(folder, TMP / "roundtrip.sb3")
         lean = comp(PROJECT, TMP / "lean.sb3", lean=True, recursion=True, pause=True)
-        for label, sb3 in (("built suite", SUITE), ("build, decomp, recomp", rebuilt), ("lean", lean)):
+        notes = []
+        fast = comp(PROJECT, TMP / "fast.sb3", notes, fast=True)
+        failures.extend(f"fast suite: {note}" for note in notes)
+        for label, sb3 in (("built suite", SUITE), ("build, decomp, recomp", rebuilt), ("lean", lean), ("fast", fast)):
             result, how = run_on_scratch(sb3)
             if result is None:
                 failures.append(f"on Scratch, {label}: {how}")
@@ -1213,6 +1309,7 @@ def main():
     problems.extend(compile_language())
     problems.extend(compile_conversions())
     problems.extend(compile_lean())
+    problems.extend(compile_fast())
     problems.extend(compile_decomp())
     problems.extend(compile_player())
     problems.extend(compile_rejects())

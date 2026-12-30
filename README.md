@@ -104,6 +104,7 @@ kitty build script.py
 kitty build cat.py mouse.py -o game.sb3
 kitty build folder/
 kitty build folder/ --lean --recursion --pause -o game.sb3
+kitty build folder/ --fast -o game.sb3
 kitty compile game.py
 kitty comp game.py
 kitty run game.sb3
@@ -169,6 +170,11 @@ broadcast ids. `--recursion` and `--pause` go with `--lean`: blocks that
 call themselves, and blocks that wait, keep the usual two-procedure form.
 A build with no `--lean` is unchanged. See
 [Lean builds](https://github.com/pi-3-14159265/kitty/wiki/lean).
+
+`--fast` rewrites the project to run fewer blocks, for emulators, big grids,
+and anything else that works without waiting. It includes the three flags
+above. In a test, a CPU with 256 opcodes ran about 10 times faster. See
+[Fast builds](https://github.com/pi-3-14159265/kitty/wiki/fast).
 
 ## Documentation
 
