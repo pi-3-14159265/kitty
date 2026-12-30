@@ -141,6 +141,17 @@ def _boolean_expr(node):
 
 # ------------------------------------------------------------------ work out constants
 
+def _shows_text(node):
+    """Code that + joins instead of adding. comp.py follows the same rule."""
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, ast.Add) and (_shows_text(node.left) or _shows_text(node.right))
+    if isinstance(node, ast.IfExp):
+        return _shows_text(node.body) or _shows_text(node.orelse)
+    if isinstance(node, ast.Call):
+        return isinstance(node.func, ast.Name) and node.func.id in {"str", "chr"}
+    return isinstance(node, ast.JoinedStr) or isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
 class _Fold(ast.NodeTransformer):
     """Do arithmetic on numbers now, and drop the branches that can never run."""
 
@@ -231,7 +242,10 @@ class _Fold(ast.NodeTransformer):
     def visit_IfExp(self, node):
         self.generic_visit(node)
         if isinstance(node.test, ast.Constant) and isinstance(node.test.value, bool):
-            return node.body if node.test.value else node.orelse
+            kept, dropped = (node.body, node.orelse) if node.test.value else (node.orelse, node.body)
+            if _shows_text(dropped) and not _shows_text(kept):
+                return node  # the dropped side is what tells + to join
+            return kept
         return node
 
     def visit_Lambda(self, node):

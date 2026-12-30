@@ -27,6 +27,7 @@ polls = 0
 SIZE = 8
 WIDE = 4
 memory = [0] * SIZE
+nickname = ""
 field = [[0] * 4 for r in range(3)]
 printed = kitty.list("printed", [], scratch=True)
 screen = [[0] * WIDE for _ in range(3)]
@@ -647,6 +648,30 @@ def run_order():
     expect("sum", len(a) * 10 + add_first(a) == 37)
     expect("in", int(9 in a) * 10 + add_first(a) == 7)
     expect("text", str(len(a)) + "-" + str(add_first(a)) == "5-7")
+
+
+def rename(number):
+    global nickname
+    nickname = "n" + str(number)
+    return nickname
+
+
+def run_joins():
+    global area, nickname
+    area = "joins"
+    nickname = "cat"
+    a = [7, 8]
+    expect("name first", nickname + str(a[1]) + " " + str(add_first(a)) == "cat8 7")
+    expect("item first", str(a[0]) + nickname + rename(5) == "7catn5")
+    expect("letter first", nickname + chr(a[0] + 60) + rename(6) == "n5Cn6")
+    line = "x"
+    line += str(a[1]) + rename(2)
+    expect("added on", line == "x8n2")
+    n = 2
+    expect("either text", nickname + ("yes" if n > 1 else "no") == "n2yes")
+    expect("text or name", (nickname if n > 1 else "none") + nickname == "n2n2")
+    expect("known side", (nickname if SIZE > 1 else "none") + nickname == "n2n2")
+    expect("either number", n + (5 if n > 1 else 6) == 7)
 
 
 def run_list_calls():
@@ -1643,6 +1668,7 @@ run_list_answers()
 run_rebuilt()
 run_choices()
 run_order()
+run_joins()
 run_grids()
 run_made_grids()
 run_machine()

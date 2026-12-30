@@ -140,7 +140,7 @@ With a number written in the code, as in `chr(9731)` or `chr(128512)`, every cha
 
 #### Add or join
 
-Scratch does not mark a value as a number or as text, so Kitty decides from your code whether `+` adds or joins. It joins when either side is text in quotes, an f-string, `str(...)`, `chr(...)`, or another join. Everything else is added, and that includes a variable that holds text:
+Scratch does not mark a value as a number or as text, so Kitty decides from your code whether `+` adds or joins. It joins when either side is text in quotes, an f-string, `str(...)`, `chr(...)`, another join, or a conditional with one of those in it, such as `("s" if n > 1 else "")`. Everything else is added, and that includes a variable that holds text:
 
 ```python
 first = "Ada"

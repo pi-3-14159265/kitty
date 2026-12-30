@@ -5086,7 +5086,10 @@ class Target:
         """A copy of this value, made now."""
         kept = self._hidden_var(node)
         self._hoist([self._store_value(kept, value, node)])
-        return Value("var", kept, value.boolean)
+        copied = Value("var", kept, value.boolean)
+        copied.text = _is_text(value)  # + still joins it
+        copied.converted = getattr(value, "converted", None)
+        return copied
 
     def _compile_value(self, node):
         if isinstance(node, ast.Constant):
@@ -5210,8 +5213,8 @@ class Target:
             number += 1
         temp = self._bind_var(None, f".v{number}", 0, False, False, node)
         test = self._compile_expr(node.test)
-        yes = self._branch_store(temp, node.body, boolean, node)
-        no = self._branch_store(temp, node.orelse, boolean, node)
+        yes, yes_text = self._branch_store(temp, node.body, boolean, node)
+        no, no_text = self._branch_store(temp, node.orelse, boolean, node)
         block = self._new_block("control_if_else")
         self._apply_boolean(block, "CONDITION", test, node.test)
         self._link(yes, block)
@@ -5219,9 +5222,12 @@ class Target:
         self._link(no, block)
         self.blocks[block]["inputs"]["SUBSTACK2"] = [2, no[0]]
         self.hoist_stack[-1].append(block)
-        return Value("var", temp, boolean)
+        chosen = Value("var", temp, boolean)
+        chosen.text = yes_text or no_text
+        return chosen
 
     def _branch_store(self, var, node, boolean, owner):
+        """The blocks that put one side of a conditional in var, and True when + would join that side."""
         self.hoist_stack.append([])
         try:
             value = self._compile_expr(node)
@@ -5232,7 +5238,7 @@ class Target:
             stored = self._store_boolean(var, value, owner)
         else:
             stored = [self._store_value(var, value, owner)]
-        return hoisted + stored
+        return hoisted + stored, _is_text(value)
 
     def _compile_call_expr(self, call):
         if isinstance(call.func, ast.Name) and call.func.id in self.ignored_names:
@@ -9933,13 +9939,13 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_text(value):
+    """Kitty can see from the code that this value is text."""
+    return value.kind == "lit" and isinstance(value.data, str) or getattr(value, "text", False)
+
+
 def _either_text(left, right):
-    for value in (left, right):
-        if value.kind == "lit" and isinstance(value.data, str):
-            return True
-        if getattr(value, "text", False):
-            return True
-    return False
+    return _is_text(left) or _is_text(right)
 
 
 def _as_text(value):
