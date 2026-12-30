@@ -15,7 +15,7 @@ Value = int | float | str
 Effect = Literal["color", "fisheye", "whirl", "pixelate", "mosaic", "brightness", "ghost"]
 SoundEffect = Literal["pitch", "pan left/right", "pan"]
 RotationStyle = Literal["left-right", "all around", "don't rotate", "left_right", "all_around", "dont rotate", "dont_rotate"]
-StopOption = Literal["all", "this script", "other scripts in sprite", "this_script", "other scripts", "other_scripts"]
+StopOption = Literal["all", "this script", "other scripts in sprite", "this_script", "other scripts", "other_scripts", "other scripts in stage"]
 DragMode = Literal["draggable", "not draggable", "not_draggable"]
 Layer = Literal["front", "back"]
 LayerDirection = Literal["forward", "backward"]
@@ -37,14 +37,23 @@ Property = Literal[
     "backdrop number",
 ]
 MathOp = Literal["abs", "floor", "ceiling", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "ln", "log", "e ^", "10 ^"]
-Index = int | float | Literal["last", "all", "random"]
-Key = Literal['space', 'up arrow', 'down arrow', 'left arrow', 'right arrow', 'up', 'down', 'left', 'right', 'enter', 'any', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'] | str
+Index = int | float | Literal["last", "all", "random", "any"]
+Key = Literal['space', 'up arrow', 'down arrow', 'left arrow', 'right arrow', 'up', 'down', 'left', 'right', 'enter', 'any', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '/', '.', ',', ';', '[', ']', '-', '=', '`'] | str | int
 GoTarget = Literal["mouse-pointer", "random position", "mouse", "mouse_pointer", "random_position"] | str
-PointTarget = Literal["mouse-pointer", "mouse", "mouse_pointer"] | str
+PointTarget = Literal["mouse-pointer", "random direction", "mouse", "mouse_pointer"] | str
 TouchTarget = Literal["mouse-pointer", "edge", "mouse", "mouse_pointer"] | str
 DistanceTarget = Literal["mouse-pointer", "mouse", "mouse_pointer"] | str
 CloneTarget = Literal["myself"] | str
 ObjectTarget = Literal["stage"] | str
+Drum = Literal["snare drum", "bass drum", "side stick", "crash cymbal", "open hi-hat", "closed hi-hat", "tambourine", "hand clap", "claves", "wood block", "cowbell", "triangle", "bongo", "conga", "cabasa", "guiro", "vibraslap", "cuica"] | Value
+Instrument = Literal["piano", "electric piano", "organ", "guitar", "electric guitar", "bass", "pizzicato", "cello", "trombone", "clarinet", "saxophone", "flute", "wooden flute", "bassoon", "choir", "vibraphone", "music box", "steel drum", "marimba", "synth lead", "synth pad"] | Value
+VideoState = Literal["on", "off", "on flipped"] | str
+VideoAttribute = Literal["motion", "direction"] | str
+VideoSubject = Literal["sprite", "stage"] | str
+Motor = Literal["motor", "motor a", "motor b", "all motors"] | str
+MotorDirection = Literal["this way", "that way", "reverse"] | str
+Tilt = Literal["up", "down", "left", "right"] | str
+AnyTilt = Literal["any", "up", "down", "left", "right"] | str
 
 
 class _With:
@@ -70,7 +79,7 @@ def when_key(key: Key) -> Callable[[F], F]:
     """Run this function when a key is pressed.
 
     Args:
-        key: "space", "up arrow", "down arrow", "left arrow", "right arrow", "enter", "any", or a letter or digit. "up", "down", "left", and "right" are the arrow keys.
+        key: "space", "up arrow", "down arrow", "left arrow", "right arrow", "enter", "any", a letter, a digit, or a symbol such as "/". "up", "down", "left", and "right" are the arrow keys. A number is a key code: 32 for space, 37 to 40 for the arrows, or 48 to 90.
     """
     ...
 
@@ -103,6 +112,45 @@ def when_timer(value: Value) -> Callable[[F], F]:
 
     Args:
         value: Seconds on the timer.
+    """
+    ...
+
+def when_touching(target: TouchTarget) -> Callable[[F], F]:
+    """Run this function when this sprite starts touching something. A hidden block.
+
+    Args:
+        target: "edge", "mouse-pointer", or a sprite name.
+    """
+    ...
+
+def when_video_motion(value: Value) -> Callable[[F], F]:
+    """Run this function when the camera sees more motion than this under the sprite.
+
+    Args:
+        value: The amount of motion to pass, from 0 to 100.
+    """
+    ...
+
+def when_wedo_distance(compare: Literal["<", ">"], value: Value) -> Callable[[F], F]:
+    """Run this function when the WeDo distance sensor passes this number.
+
+    Args:
+        compare: "<" or ">".
+        value: The distance to compare with.
+    """
+    ...
+
+@overload
+def when_wedo_tilted(fn: F) -> F:
+    """Run this function when the WeDo tilt sensor is tilted any way."""
+    ...
+
+@overload
+def when_wedo_tilted(direction: AnyTilt = "any") -> Callable[[F], F]:
+    """Run this function when the WeDo tilt sensor is tilted.
+
+    Args:
+        direction: "any", "up", "down", "left", or "right".
     """
     ...
 
@@ -354,7 +402,7 @@ def think_for(message: Value, seconds: Value) -> None:
     """
     ...
 
-def switch_costume(costume: str) -> None:
+def switch_costume(costume: Value) -> None:
     """Switch to a costume on this sprite.
 
     Args:
@@ -366,7 +414,7 @@ def next_costume() -> None:
     """Switch to the next costume."""
     ...
 
-def switch_backdrop(backdrop: str) -> None:
+def switch_backdrop(backdrop: Value) -> None:
     """Switch the stage backdrop.
 
     Args:
@@ -374,7 +422,7 @@ def switch_backdrop(backdrop: str) -> None:
     """
     ...
 
-def switch_backdrop_and_wait(backdrop: str) -> None:
+def switch_backdrop_and_wait(backdrop: Value) -> None:
     """Switch the backdrop and wait for other scripts that start because of it.
 
     Args:
@@ -469,7 +517,7 @@ def size() -> Number:
     """Return the sprite's size."""
     ...
 
-def play_until_done(sound: str) -> None:
+def play_until_done(sound: Value) -> None:
     """Play a sound and wait until it finishes.
 
     Args:
@@ -477,7 +525,7 @@ def play_until_done(sound: str) -> None:
     """
     ...
 
-def start_sound(sound: str) -> None:
+def start_sound(sound: Value) -> None:
     """Start a sound without waiting.
 
     Args:
@@ -531,6 +579,77 @@ def volume() -> Number:
     """Return the volume."""
     ...
 
+def play_drum(drum: Drum, beats: Value) -> None:
+    """Play a drum and wait.
+
+    Args:
+        drum: A drum name such as "snare drum", or its number from 1 to 18.
+        beats: How many beats. At the usual tempo of 60, a beat is one second.
+    """
+    ...
+
+def rest(beats: Value) -> None:
+    """Wait for a number of beats, playing nothing.
+
+    Args:
+        beats: How many beats. At the usual tempo of 60, a beat is one second.
+    """
+    ...
+
+def play_note(note: Value, beats: Value) -> None:
+    """Play a note with this sprite's instrument, and wait.
+
+    Args:
+        note: 0 to 130. 60 is middle C, and each step is one key on a piano.
+        beats: How many beats. At the usual tempo of 60, a beat is one second.
+    """
+    ...
+
+def set_instrument(instrument: Instrument) -> None:
+    """Set the instrument that this sprite's notes use.
+
+    Args:
+        instrument: An instrument name such as "flute", or its number from 1 to 21.
+    """
+    ...
+
+def set_tempo(tempo: Value) -> None:
+    """Set the tempo for every sprite.
+
+    Args:
+        tempo: Beats per minute, from 20 to 500.
+    """
+    ...
+
+def change_tempo(amount: Value) -> None:
+    """Change the tempo.
+
+    Args:
+        amount: How many beats per minute to add.
+    """
+    ...
+
+def tempo() -> Number:
+    """The tempo, in beats per minute."""
+    ...
+
+def play_midi_drum(drum: Value, beats: Value) -> None:
+    """Play a drum by its MIDI number, as Scratch 1.4 did, and wait. A hidden block.
+
+    Args:
+        drum: A MIDI drum number, from 35 to 81.
+        beats: How many beats. At the usual tempo of 60, a beat is one second.
+    """
+    ...
+
+def set_midi_instrument(instrument: Value) -> None:
+    """Set the instrument by its MIDI number, as Scratch 1.4 did. A hidden block.
+
+    Args:
+        instrument: A MIDI instrument number, from 1 to 128.
+    """
+    ...
+
 def wait(seconds: Value) -> None:
     """Wait a number of seconds.
 
@@ -567,6 +686,27 @@ def repeat_until(condition: bool) -> _With:
     """
     ...
 
+def while_(condition: bool) -> _With:
+    """Repeat the with-block while the condition is true. A hidden block.
+
+    Args:
+        condition: A comparison, touching, or other boolean block.
+    """
+    ...
+
+def for_each(variable: Any, times: Value) -> _With:
+    """Run the with-block once for each number from 1, counting in the variable. A hidden block.
+
+    Args:
+        variable: The variable that counts. Create it first.
+        times: How many times to run. Scratch reads it again before each pass.
+    """
+    ...
+
+def all_at_once() -> _With:
+    """Run the with-block once. In Scratch 3.0 it changes nothing. A hidden block."""
+    ...
+
 def wait_until(condition: bool) -> None:
     """Wait until the condition is true.
 
@@ -593,6 +733,18 @@ def create_clone(target: CloneTarget = "myself") -> None:
 
 def delete_clone() -> None:
     """Delete this clone."""
+    ...
+
+def counter() -> Number:
+    """Scratch's hidden counter. The whole project shares one."""
+    ...
+
+def increment_counter() -> None:
+    """Add 1 to the hidden counter."""
+    ...
+
+def clear_counter() -> None:
+    """Set the hidden counter to 0."""
     ...
 
 def touching(target: TouchTarget) -> bool:
@@ -644,7 +796,7 @@ def key_pressed(key: Key) -> bool:
     """True while a key is pressed.
 
     Args:
-        key: "space", "up arrow", "down arrow", "left arrow", "right arrow", "enter", "any", or a letter or digit. "up", "down", "left", and "right" are the arrow keys.
+        key: "space", "up arrow", "down arrow", "left arrow", "right arrow", "enter", "any", a letter, a digit, or a symbol such as "/". "up", "down", "left", and "right" are the arrow keys. A number is a key code: 32 for space, 37 to 40 for the arrows, or 48 to 90.
     """
     ...
 
@@ -670,6 +822,10 @@ def set_drag_mode(mode: DragMode) -> None:
 
 def loudness() -> Number:
     """How loud the microphone is."""
+    ...
+
+def loud() -> bool:
+    """True while the loudness is over 10. A hidden block."""
     ...
 
 def timer() -> Number:
@@ -703,6 +859,43 @@ def days_since_2000() -> Number:
 
 def username() -> Value:
     """The Scratch username of the viewer."""
+    ...
+
+def stage_name() -> Value:
+    """The stage's name, which is always "Stage". A hidden example block."""
+    ...
+
+def is_turbowarp() -> bool:
+    """True when the project runs in TurboWarp. Always false in Scratch."""
+    ...
+
+def is_compiled() -> bool:
+    """True when TurboWarp's compiler is on. Always false in Scratch."""
+    ...
+
+def turn_video(state: VideoState) -> None:
+    """Turn the camera on or off.
+
+    Args:
+        state: "on", "off", or "on flipped".
+    """
+    ...
+
+def set_video_transparency(percent: Value) -> None:
+    """Set how see-through the video is.
+
+    Args:
+        percent: 0 shows the video fully, and 100 hides it.
+    """
+    ...
+
+def video(what: VideoAttribute, where: VideoSubject = "sprite") -> Number:
+    """How the picture from the camera moves.
+
+    Args:
+        what: "motion" for how much moves, from 0 to 100, or "direction" for which way.
+        where: "sprite" for the part under this sprite, or "stage" for all of it.
+    """
     ...
 
 def subtract(a: Value, b: Value) -> Number:
@@ -991,6 +1184,30 @@ def change_pen_color(amount: Value) -> None:
     """
     ...
 
+def set_pen_hue(hue: Value) -> None:
+    """Set the pen color by a number. A hidden block.
+
+    Args:
+        hue: The color, from 0 to 200, as in Scratch 2.0.
+    """
+    ...
+
+def set_pen_shade(shade: Value) -> None:
+    """Set how light the pen color is, as in Scratch 2.0. A hidden block.
+
+    Args:
+        shade: 0 is nearly black, 50 is the full color, and 100 is nearly white.
+    """
+    ...
+
+def change_pen_shade(amount: Value) -> None:
+    """Change how light the pen color is, as in Scratch 2.0. A hidden block.
+
+    Args:
+        amount: How much to add to the shade.
+    """
+    ...
+
 def set_pen_size(size: Value) -> None:
     """Set the pen size.
 
@@ -1022,6 +1239,86 @@ def change_pen(param: PenParam, value: Value) -> None:
     Args:
         param: "color", "saturation", "brightness", or "transparency".
         value: How much to add.
+    """
+    ...
+
+def wedo_motor_on_for(motor: Motor, seconds: Value) -> None:
+    """Turn a LEGO WeDo 2.0 motor on, and wait until it stops.
+
+    Args:
+        motor: "motor", "motor a", "motor b", or "all motors".
+        seconds: How long to run it, up to 15 seconds.
+    """
+    ...
+
+def wedo_motor_on(motor: Motor = "motor") -> None:
+    """Turn a WeDo motor on.
+
+    Args:
+        motor: "motor", "motor a", "motor b", or "all motors".
+    """
+    ...
+
+def wedo_motor_off(motor: Motor = "motor") -> None:
+    """Turn a WeDo motor off.
+
+    Args:
+        motor: "motor", "motor a", "motor b", or "all motors".
+    """
+    ...
+
+def wedo_motor_power(motor: Motor, power: Value) -> None:
+    """Set a WeDo motor's power, and turn it on.
+
+    Args:
+        motor: "motor", "motor a", "motor b", or "all motors".
+        power: 0 to 100.
+    """
+    ...
+
+def wedo_motor_direction(motor: Motor, direction: MotorDirection) -> None:
+    """Set which way a WeDo motor turns.
+
+    Args:
+        motor: "motor", "motor a", "motor b", or "all motors".
+        direction: "this way", "that way", or "reverse".
+    """
+    ...
+
+def wedo_light(color: Value) -> None:
+    """Set the color of the WeDo hub's light.
+
+    Args:
+        color: The color, from 0 to 100.
+    """
+    ...
+
+def wedo_note(note: Value, seconds: Value) -> None:
+    """Play a note on the WeDo hub, and wait.
+
+    Args:
+        note: 25 to 125. 60 is middle C.
+        seconds: How long to play it, up to 3 seconds.
+    """
+    ...
+
+def wedo_distance() -> Number:
+    """What the WeDo distance sensor reads."""
+    ...
+
+def wedo_tilted(direction: AnyTilt = "any") -> bool:
+    """True while the WeDo tilt sensor is tilted 15 degrees or more.
+
+    Args:
+        direction: "any", "up", "down", "left", or "right".
+    """
+    ...
+
+def wedo_tilt_angle(direction: Tilt) -> Number:
+    """How far the WeDo tilt sensor is tilted, in degrees.
+
+    Args:
+        direction: "up", "down", "left", or "right".
     """
     ...
 
@@ -1283,6 +1580,8 @@ def start_with(
     layer: int | None = None,
     backdrop: str | None = None,
     tempo: Number | None = None,
+    video: VideoState | None = None,
+    video_transparency: Number | None = None,
 ) -> None:
     """How this sprite, or the stage, starts when the project opens.
 
@@ -1303,6 +1602,8 @@ def start_with(
             go in front, in file order.
         backdrop: Stage only. The backdrop name to start with.
         tempo: Stage only. The music tempo. The default is 60.
+        video: Stage only, for a project with video blocks. The default is "on".
+        video_transparency: Stage only. The default is 50.
     """
     ...
 
@@ -1488,7 +1789,7 @@ class Sprite:
         """
         ...
 
-    def switch_costume(self, costume: str) -> None:
+    def switch_costume(self, costume: Value) -> None:
         """Switch to a costume on this sprite.
 
         Args:
@@ -1500,7 +1801,7 @@ class Sprite:
         """Switch to the next costume."""
         ...
 
-    def switch_backdrop(self, backdrop: str) -> None:
+    def switch_backdrop(self, backdrop: Value) -> None:
         """Switch the stage backdrop.
 
         Args:
@@ -1508,7 +1809,7 @@ class Sprite:
         """
         ...
 
-    def switch_backdrop_and_wait(self, backdrop: str) -> None:
+    def switch_backdrop_and_wait(self, backdrop: Value) -> None:
         """Switch the backdrop and wait for other scripts that start because of it.
 
         Args:
@@ -1603,7 +1904,7 @@ class Sprite:
         """Return the sprite's size."""
         ...
 
-    def play_until_done(self, sound: str) -> None:
+    def play_until_done(self, sound: Value) -> None:
         """Play a sound and wait until it finishes.
 
         Args:
@@ -1611,7 +1912,7 @@ class Sprite:
         """
         ...
 
-    def start_sound(self, sound: str) -> None:
+    def start_sound(self, sound: Value) -> None:
         """Start a sound without waiting.
 
         Args:
@@ -1665,6 +1966,77 @@ class Sprite:
         """Return the volume."""
         ...
 
+    def play_drum(self, drum: Drum, beats: Value) -> None:
+        """Play a drum and wait.
+
+        Args:
+            drum: A drum name such as "snare drum", or its number from 1 to 18.
+            beats: How many beats. At the usual tempo of 60, a beat is one second.
+        """
+        ...
+
+    def rest(self, beats: Value) -> None:
+        """Wait for a number of beats, playing nothing.
+
+        Args:
+            beats: How many beats. At the usual tempo of 60, a beat is one second.
+        """
+        ...
+
+    def play_note(self, note: Value, beats: Value) -> None:
+        """Play a note with this sprite's instrument, and wait.
+
+        Args:
+            note: 0 to 130. 60 is middle C, and each step is one key on a piano.
+            beats: How many beats. At the usual tempo of 60, a beat is one second.
+        """
+        ...
+
+    def set_instrument(self, instrument: Instrument) -> None:
+        """Set the instrument that this sprite's notes use.
+
+        Args:
+            instrument: An instrument name such as "flute", or its number from 1 to 21.
+        """
+        ...
+
+    def set_tempo(self, tempo: Value) -> None:
+        """Set the tempo for every sprite.
+
+        Args:
+            tempo: Beats per minute, from 20 to 500.
+        """
+        ...
+
+    def change_tempo(self, amount: Value) -> None:
+        """Change the tempo.
+
+        Args:
+            amount: How many beats per minute to add.
+        """
+        ...
+
+    def tempo(self) -> Number:
+        """The tempo, in beats per minute."""
+        ...
+
+    def play_midi_drum(self, drum: Value, beats: Value) -> None:
+        """Play a drum by its MIDI number, as Scratch 1.4 did, and wait. A hidden block.
+
+        Args:
+            drum: A MIDI drum number, from 35 to 81.
+            beats: How many beats. At the usual tempo of 60, a beat is one second.
+        """
+        ...
+
+    def set_midi_instrument(self, instrument: Value) -> None:
+        """Set the instrument by its MIDI number, as Scratch 1.4 did. A hidden block.
+
+        Args:
+            instrument: A MIDI instrument number, from 1 to 128.
+        """
+        ...
+
     def wait(self, seconds: Value) -> None:
         """Wait a number of seconds.
 
@@ -1701,6 +2073,27 @@ class Sprite:
         """
         ...
 
+    def while_(self, condition: bool) -> _With:
+        """Repeat the with-block while the condition is true. A hidden block.
+
+        Args:
+            condition: A comparison, touching, or other boolean block.
+        """
+        ...
+
+    def for_each(self, variable: Any, times: Value) -> _With:
+        """Run the with-block once for each number from 1, counting in the variable. A hidden block.
+
+        Args:
+            variable: The variable that counts. Create it first.
+            times: How many times to run. Scratch reads it again before each pass.
+        """
+        ...
+
+    def all_at_once(self) -> _With:
+        """Run the with-block once. In Scratch 3.0 it changes nothing. A hidden block."""
+        ...
+
     def wait_until(self, condition: bool) -> None:
         """Wait until the condition is true.
 
@@ -1727,6 +2120,18 @@ class Sprite:
 
     def delete_clone(self) -> None:
         """Delete this clone."""
+        ...
+
+    def counter(self) -> Number:
+        """Scratch's hidden counter. The whole project shares one."""
+        ...
+
+    def increment_counter(self) -> None:
+        """Add 1 to the hidden counter."""
+        ...
+
+    def clear_counter(self) -> None:
+        """Set the hidden counter to 0."""
         ...
 
     def touching(self, target: TouchTarget) -> bool:
@@ -1778,7 +2183,7 @@ class Sprite:
         """True while a key is pressed.
 
         Args:
-            key: "space", "up arrow", "down arrow", "left arrow", "right arrow", "enter", "any", or a letter or digit. "up", "down", "left", and "right" are the arrow keys.
+            key: "space", "up arrow", "down arrow", "left arrow", "right arrow", "enter", "any", a letter, a digit, or a symbol such as "/". "up", "down", "left", and "right" are the arrow keys. A number is a key code: 32 for space, 37 to 40 for the arrows, or 48 to 90.
         """
         ...
 
@@ -1804,6 +2209,10 @@ class Sprite:
 
     def loudness(self) -> Number:
         """How loud the microphone is."""
+        ...
+
+    def loud(self) -> bool:
+        """True while the loudness is over 10. A hidden block."""
         ...
 
     def timer(self) -> Number:
@@ -1837,6 +2246,43 @@ class Sprite:
 
     def username(self) -> Value:
         """The Scratch username of the viewer."""
+        ...
+
+    def stage_name(self) -> Value:
+        """The stage's name, which is always "Stage". A hidden example block."""
+        ...
+
+    def is_turbowarp(self) -> bool:
+        """True when the project runs in TurboWarp. Always false in Scratch."""
+        ...
+
+    def is_compiled(self) -> bool:
+        """True when TurboWarp's compiler is on. Always false in Scratch."""
+        ...
+
+    def turn_video(self, state: VideoState) -> None:
+        """Turn the camera on or off.
+
+        Args:
+            state: "on", "off", or "on flipped".
+        """
+        ...
+
+    def set_video_transparency(self, percent: Value) -> None:
+        """Set how see-through the video is.
+
+        Args:
+            percent: 0 shows the video fully, and 100 hides it.
+        """
+        ...
+
+    def video(self, what: VideoAttribute, where: VideoSubject = "sprite") -> Number:
+        """How the picture from the camera moves.
+
+        Args:
+            what: "motion" for how much moves, from 0 to 100, or "direction" for which way.
+            where: "sprite" for the part under this sprite, or "stage" for all of it.
+        """
         ...
 
     def subtract(self, a: Value, b: Value) -> Number:
@@ -2125,6 +2571,30 @@ class Sprite:
         """
         ...
 
+    def set_pen_hue(self, hue: Value) -> None:
+        """Set the pen color by a number. A hidden block.
+
+        Args:
+            hue: The color, from 0 to 200, as in Scratch 2.0.
+        """
+        ...
+
+    def set_pen_shade(self, shade: Value) -> None:
+        """Set how light the pen color is, as in Scratch 2.0. A hidden block.
+
+        Args:
+            shade: 0 is nearly black, 50 is the full color, and 100 is nearly white.
+        """
+        ...
+
+    def change_pen_shade(self, amount: Value) -> None:
+        """Change how light the pen color is, as in Scratch 2.0. A hidden block.
+
+        Args:
+            amount: How much to add to the shade.
+        """
+        ...
+
     def set_pen_size(self, size: Value) -> None:
         """Set the pen size.
 
@@ -2156,6 +2626,86 @@ class Sprite:
         Args:
             param: "color", "saturation", "brightness", or "transparency".
             value: How much to add.
+        """
+        ...
+
+    def wedo_motor_on_for(self, motor: Motor, seconds: Value) -> None:
+        """Turn a LEGO WeDo 2.0 motor on, and wait until it stops.
+
+        Args:
+            motor: "motor", "motor a", "motor b", or "all motors".
+            seconds: How long to run it, up to 15 seconds.
+        """
+        ...
+
+    def wedo_motor_on(self, motor: Motor = "motor") -> None:
+        """Turn a WeDo motor on.
+
+        Args:
+            motor: "motor", "motor a", "motor b", or "all motors".
+        """
+        ...
+
+    def wedo_motor_off(self, motor: Motor = "motor") -> None:
+        """Turn a WeDo motor off.
+
+        Args:
+            motor: "motor", "motor a", "motor b", or "all motors".
+        """
+        ...
+
+    def wedo_motor_power(self, motor: Motor, power: Value) -> None:
+        """Set a WeDo motor's power, and turn it on.
+
+        Args:
+            motor: "motor", "motor a", "motor b", or "all motors".
+            power: 0 to 100.
+        """
+        ...
+
+    def wedo_motor_direction(self, motor: Motor, direction: MotorDirection) -> None:
+        """Set which way a WeDo motor turns.
+
+        Args:
+            motor: "motor", "motor a", "motor b", or "all motors".
+            direction: "this way", "that way", or "reverse".
+        """
+        ...
+
+    def wedo_light(self, color: Value) -> None:
+        """Set the color of the WeDo hub's light.
+
+        Args:
+            color: The color, from 0 to 100.
+        """
+        ...
+
+    def wedo_note(self, note: Value, seconds: Value) -> None:
+        """Play a note on the WeDo hub, and wait.
+
+        Args:
+            note: 25 to 125. 60 is middle C.
+            seconds: How long to play it, up to 3 seconds.
+        """
+        ...
+
+    def wedo_distance(self) -> Number:
+        """What the WeDo distance sensor reads."""
+        ...
+
+    def wedo_tilted(self, direction: AnyTilt = "any") -> bool:
+        """True while the WeDo tilt sensor is tilted 15 degrees or more.
+
+        Args:
+            direction: "any", "up", "down", "left", or "right".
+        """
+        ...
+
+    def wedo_tilt_angle(self, direction: Tilt) -> Number:
+        """How far the WeDo tilt sensor is tilted, in degrees.
+
+        Args:
+            direction: "up", "down", "left", or "right".
         """
         ...
 

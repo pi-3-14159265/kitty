@@ -27,7 +27,8 @@ The project gets the keyboard, the mouse, and the touch screen. A sprite set
 to be draggable, with `kitty.start_with(draggable=True)` or
 `kitty.set_drag_mode("draggable")`, can be dragged. `kitty.ask` opens an
 answer box under the stage. Variables and lists with `show=True` appear on the
-stage. Sounds play, the pen draws, and Music extension blocks play.
+stage. Sounds play, the pen draws, Music blocks play, and Video blocks use your
+camera when you let them. [LEGO WeDo 2.0](wedo.md) hubs do not connect.
 
 ## Verbose mode
 

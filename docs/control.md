@@ -65,9 +65,9 @@ kitty.wait_until(kitty.key_pressed("space"))
 
 ### kitty.stop
 
-Stop scripts. Pick one of the three choices.
+Stop scripts. Pick one of the choices.
 
-**what:** `all` stops every script in the project. `this script` stops the script that reached this block. `other scripts` stops the rest and lets this one continue.
+**what:** `all` stops every script in the project. `this script` stops the script that reached this block. `other scripts` stops the rest of this sprite's scripts and lets this one continue. `other scripts in stage` is an old name for `other scripts`.
 
 ```python
 kitty.stop("all")
@@ -95,3 +95,5 @@ Remove this clone. The original sprite stays. On the original, this block does n
 ```python
 kitty.delete_clone()
 ```
+
+Scratch has more control blocks that its palette does not show: `kitty.while_`, `kitty.for_each`, `kitty.all_at_once`, and a counter. See [Hidden and hacked blocks](hidden-blocks.md#hidden-and-hacked-blocks).

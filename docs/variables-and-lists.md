@@ -136,7 +136,7 @@ kitty.add("fish", items)
 
 Delete an item from a one-dimensional list.
 
-**index:** the position, starting at 0, or `last`, `all`, or `random`.
+**index:** the position, starting at 0, or `last`, `all`, or `random`. `any` is the same as `random`.
 
 **list:** the list.
 

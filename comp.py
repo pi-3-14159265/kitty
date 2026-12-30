@@ -29,7 +29,7 @@ from xml.etree import ElementTree
 
 import kitty_fast
 import kitty_syntax
-from kitty import BLOCKS, DECLARATIONS, MATH, MENUS, REQUIRED
+from kitty import BLOCKS, CHOICES, DECLARATIONS, MATH, MENUS, REQUIRED
 
 
 class CompileError(Exception):
@@ -82,6 +82,7 @@ _SPECIAL_MENUS = {
     "stage": "_stage_",
     "edge": "_edge_",
 }
+_KEY_CODES = {32: "space", 37: "left arrow", 38: "up arrow", 39: "right arrow", 40: "down arrow"}
 _KEYS = {
     "up": "up arrow",
     "down": "down arrow",
@@ -104,6 +105,7 @@ _STOP = {
     "other scripts": "other scripts in sprite",
     "other scripts in sprite": "other scripts in sprite",
     "other_scripts": "other scripts in sprite",
+    "other scripts in stage": "other scripts in stage",
 }
 _DRAG = {
     "draggable": "draggable",
@@ -139,7 +141,24 @@ _YIELDS = frozenset({
     "think_for",
     "play_until_done",
     "switch_backdrop_and_wait",
+    "play_drum",
+    "play_midi_drum",
+    "play_note",
+    "rest",
+    "wedo_motor_on_for",
+    "wedo_motor_on",
+    "wedo_motor_off",
+    "wedo_motor_power",
+    "wedo_motor_direction",
+    "wedo_light",
+    "wedo_note",
 })
+_WITH_BLOCKS = (
+    "with expects kitty.repeat, kitty.forever, kitty.if_, kitty.repeat_until, kitty.while_, kitty.for_each, or kitty.all_at_once"
+)
+_INDEX_WORDS = {"last", "all", "random", "any"}
+_COUNTED_MENUS = {"costume", "backdrop", "sound"}
+_NUMBERED_MENUS = _COUNTED_MENUS | {"drum", "instrument", "note"}
 _SHORT_LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _SHORT_ALL = _SHORT_LETTERS + "0123456789"
 
@@ -401,9 +420,10 @@ _OF_PROPERTIES = {
 # Python's conversions. Scratch values have no type, so these also tell + whether to add or to join.
 _CONVERSIONS = {"int", "float", "str", "chr"}
 # Blocks whose answer is already a whole number, and blocks whose answer is always a number.
-_WHOLE_BLOCKS = {"operator_round", "operator_length", "data_lengthoflist", "data_itemnumoflist"}
+_WHOLE_BLOCKS = {"operator_round", "operator_length", "data_lengthoflist", "data_itemnumoflist", "control_get_counter"}
 _NUMBER_BLOCKS = _WHOLE_BLOCKS | {
     "operator_add", "operator_subtract", "operator_multiply", "operator_divide", "operator_mod", "operator_mathop",
+    "music_getTempo",
 }
 # chr(n) is letter (n - 8) of this text. It starts at 9, the tab: Scratch deletes character 8, the
 # backspace, from a project when it opens it, and every letter after it would move down by one.
@@ -1897,8 +1917,8 @@ class Target:
         if self.is_stage:
             data.update({
                 "tempo": start.get("tempo", 60),
-                "videoTransparency": 50,
-                "videoState": "on",
+                "videoTransparency": start.get("video_transparency", 50),
+                "videoState": start.get("video", "on"),
                 "textToSpeechLanguage": None,
             })
         else:
@@ -2707,7 +2727,7 @@ class Target:
 
     _START_KEYS = {
         False: {"x", "y", "direction", "size", "visible", "costume", "rotation_style", "draggable", "volume", "layer"},
-        True: {"backdrop", "volume", "tempo"},
+        True: {"backdrop", "volume", "tempo", "video", "video_transparency"},
     }
 
     def _set_start(self, settings, node):
@@ -2724,6 +2744,8 @@ class Target:
                     self._error(node, f"{key} is a {key} name")
             elif key == "rotation_style":
                 value = _normalize_field("field:rotation", value if isinstance(value, str) else "", node)
+            elif key == "video":
+                value = self._menu_choice("video_state", value, node)
             elif isinstance(value, bool) or not _is_number(value):
                 self._error(node, f"{key} is a number")
             elif key == "layer" and (value != int(value) or value < 1):
@@ -2924,8 +2946,10 @@ class Target:
         if name in hats:
             return hats[name], {}
         if name == "when_key":
-            if not args or not isinstance(args[0], str):
+            if not args or not (isinstance(args[0], str) or _is_number(args[0])):
                 self._error(dec, 'when_key needs a key, for example "space"')
+            if _is_number(args[0]):
+                return "key", {"key": self._key_from_code(args[0], dec)}
             return "key", {"key": args[0]}
         if name == "when_backdrop":
             if not args or not isinstance(args[0], str):
@@ -2943,6 +2967,22 @@ class Target:
             if not args or isinstance(args[0], bool) or not isinstance(args[0], (int, float)):
                 self._error(dec, "when_timer needs a number")
             return "timer", {"value": args[0]}
+        if name == "when_touching":
+            if not args or not isinstance(args[0], str):
+                self._error(dec, 'when_touching needs "edge", "mouse-pointer", or a sprite name')
+            return "touching", {"target": args[0]}
+        if name == "when_video_motion":
+            if not args or not _is_number(args[0]):
+                self._error(dec, "when_video_motion needs a number")
+            return "video_motion", {"value": args[0]}
+        if name == "when_wedo_distance":
+            if len(args) != 2 or not isinstance(args[0], str) or not _is_number(args[1]):
+                self._error(dec, 'when_wedo_distance needs "<" or ">", then a number')
+            return "wedo_distance", {"compare": args[0], "value": args[1]}
+        if name == "when_wedo_tilted":
+            if args and not isinstance(args[0], str):
+                self._error(dec, 'when_wedo_tilted needs a direction, for example "up"')
+            return "wedo_tilted", {"direction": args[0] if args else "any"}
         if name == "block":
             info = {"warp": bool(kwargs.get("warp", True))}
             returns = [node for node in kitty_syntax.own_nodes(fn.body) if isinstance(node, ast.Return)]
@@ -2981,6 +3021,26 @@ class Target:
             menu = "LOUDNESS" if kind == "loudness" else "TIMER"
             self.blocks[block]["fields"]["WHENGREATERTHANMENU"] = [menu, None]
             self._literal_input(block, "VALUE", "positive", info["value"])
+            return block
+        if kind == "touching":
+            block = self._new_block("event_whentouchingobject")
+            self._apply_menu(block, "TOUCHINGOBJECTMENU", "touching_hat", Value("lit", info["target"]), node)
+            return block
+        if kind == "video_motion":
+            block = self._new_block("videoSensing_whenMotionGreaterThan")
+            self.project.extensions.add("videoSensing")
+            self._literal_input(block, "REFERENCE", "number", info["value"])
+            return block
+        if kind == "wedo_distance":
+            block = self._new_block("wedo2_whenDistance")
+            self.project.extensions.add("wedo2")
+            self._apply_menu(block, "OP", "compare", Value("lit", info["compare"]), node)
+            self._literal_input(block, "REFERENCE", "number", info["value"])
+            return block
+        if kind == "wedo_tilted":
+            block = self._new_block("wedo2_whenTilted")
+            self.project.extensions.add("wedo2")
+            self._apply_menu(block, "TILT_DIRECTION_ANY", "tilted", Value("lit", info["direction"]), node)
             return block
         self._error(node, f"unknown hat {kind}")
 
@@ -4436,6 +4496,9 @@ class Target:
         if _loop_can_return(stmt):
             self.arm_returns = True
             return self._rewrite_loop(stmt), True
+        if _cblock_kind(stmt) == "all_at_once":
+            body = self._lower_stmt_list(stmt.body) or [self._pass(stmt)]
+            return [self._mark(ast.With(items=stmt.items, body=body), stmt)], _contains_return(stmt.body)
         return [stmt], False
 
     def _rewrite_loop(self, stmt):
@@ -4465,6 +4528,17 @@ class Target:
             test = self._and_done(self._negate(call.args[0], stmt), stmt)
             body = self._lower_stmt_list(stmt.body) or [self._pass(stmt)]
             return [self._make_while(test, body, stmt)]
+        if kind == "while_":
+            test = self._condition_arg(stmt.items[0].context_expr)
+            if test is None:
+                self._error(stmt, "while_ needs a condition")
+            body = self._lower_stmt_list(stmt.body) or [self._pass(stmt)]
+            return [self._make_while(self._and_done(test, stmt), body, stmt)]
+        if kind == "for_each":
+            count = self._fresh_ident("count")
+            test, start = self._for_each_parts(stmt.items[0].context_expr, count, stmt)
+            loop = self._make_while(self._and_done(test, stmt), [*start, *self._lower_stmt_list(stmt.body)], stmt)
+            return [self._assign_name(count, self._const(0, stmt), stmt), loop]
         self._error(stmt, "return inside this loop works with while, forever, repeat, and for i in range(n)")
 
     def _rewrite_for(self, stmt):
@@ -4852,7 +4926,9 @@ class Target:
             return None
         if step.data == 0:
             return None
-        return len(range(start.data, stop.data, step.data))
+        steps = range(start.data, stop.data, step.data)
+        # len() stops at 2 ** 63, and Scratch can repeat more times than that.
+        return (steps[-1] - steps[0]) // step.data + 1 if steps else 0
 
     def _compile_while(self, stmt):
         if stmt.orelse:
@@ -4882,6 +4958,53 @@ class Target:
         if heads:
             self.blocks[block]["inputs"]["SUBSTACK"] = [2, heads[0]]
         return [block]
+
+    def _while_block(self, test, body, node):
+        condition, setup, owners = self._isolated_value(test)
+        if setup or owners:
+            # The test needs blocks of its own, so work it out again after every pass.
+            block = self._new_block("control_repeat_until")
+            return self._poll_until(block, self._negate(test, node), self._not_value(condition, test), setup, owners, body, node)
+        block = self._new_block("control_while")
+        self._apply_boolean(block, "CONDITION", condition, test)
+        heads = self._compile_stmts(body)
+        self._link(heads, block)
+        if heads:
+            self.blocks[block]["inputs"]["SUBSTACK"] = [2, heads[0]]
+        return [block]
+
+    def _for_each_block(self, spec, body, call):
+        """for each [variable] in (times): Scratch counts from 1 in the variable, and reads times again for each pass."""
+        variable, times = self._bind_params(spec, call)
+        var = self._as_var(variable, call)
+        first = []
+        counted = var
+        if getattr(var, "frame", None):
+            # A function's own variable is an item of a list. Scratch counts in a real variable, and each pass copies it.
+            counted = self._find_var(".each") or self._bind_var(None, ".each", 0, False, False, call)
+            first = [self._store_value(var, Value("var", counted), call)]
+        block = self._new_block(spec.opcode)
+        self.blocks[block]["fields"]["VARIABLE"] = [counted.name, counted.vid]
+        self._apply_slot(block, "VALUE", "whole", times, call)
+        heads = first + self._compile_stmts(body)
+        self._link(heads, block)
+        if heads:
+            self.blocks[block]["inputs"]["SUBSTACK"] = [2, heads[0]]
+        return [block]
+
+    def _for_each_parts(self, call, count, source):
+        """kitty.for_each written as a counter: its two inputs, and the statements that start each pass."""
+        given = dict(zip(("variable", "times"), call.args))
+        given.update((item.arg, item.value) for item in call.keywords)
+        if set(given) != {"variable", "times"} or len(call.args) + len(call.keywords) != 2:
+            self._error(call, "for_each needs a variable and a number")
+
+        def store():
+            var = self._as_var(self._compile_expr(given["variable"]), call)
+            return [self._store_value(var, self._compile_expr(self._name(count, source)), call)]
+
+        test = self._compare_name(count, ast.Lt(), given["times"], source)
+        return test, [self._aug_by(count, self._const(1, source), source), self._mark(_Do(store), source)]
 
     def _wait_until(self, until, node):
         condition, setup, owners = self._isolated_value(until)
@@ -4969,15 +5092,21 @@ class Target:
         if item.optional_vars is not None:
             self._error(stmt, "this with block does not assign a name")
         if not isinstance(item.context_expr, ast.Call):
-            self._error(item.context_expr, "with expects kitty.repeat, kitty.forever, kitty.if_, or kitty.repeat_until")
+            self._error(item.context_expr, _WITH_BLOCKS)
         name = self._block_name(item.context_expr.func)
         spec = BLOCKS.get(name) if name else None
         if spec is None or spec.shape != "c":
-            self._error(item.context_expr, "with expects kitty.repeat, kitty.forever, kitty.if_, or kitty.repeat_until")
+            self._error(item.context_expr, _WITH_BLOCKS)
         if name == "repeat_until":
             until = self._condition_arg(item.context_expr)
             if until is not None:
                 return self._repeat_until_loop(until, stmt.body, item.context_expr)
+        if name == "while_":
+            test = self._condition_arg(item.context_expr)
+            if test is not None:
+                return self._while_block(test, stmt.body, item.context_expr)
+        if name == "for_each":
+            return self._for_each_block(spec, stmt.body, item.context_expr)
         block = self._emit_spec(spec, item.context_expr)
         body = self._compile_stmts(stmt.body)
         self._link(body, block)
@@ -6134,13 +6263,13 @@ class Target:
             label = self._block_name(call.func) or spec.opcode
             self._error(call, f"{label} takes {len(params)} values")
         for param, arg in zip(params, call.args):
-            bound[param[0]] = self._compile_expr(arg)
+            bound[param[0]] = self._compile_input(param, arg)
         for keyword in call.keywords:
             if keyword.arg not in names:
                 self._error(keyword, f"unknown input {keyword.arg}")
             if keyword.arg in bound:
                 self._error(keyword, f"{keyword.arg} was given twice")
-            bound[keyword.arg] = self._compile_expr(keyword.value)
+            bound[keyword.arg] = self._compile_input(params[names.index(keyword.arg)], keyword.value)
         values = []
         for param in params:
             name = param[0]
@@ -6152,6 +6281,16 @@ class Target:
             else:
                 self._error(call, f"missing {name}")
         return values
+
+    def _compile_input(self, param, arg):
+        value = self._compile_expr(arg)
+        if param[2].removeprefix("menu:") in _COUNTED_MENUS and value.kind == "lit" and _is_number(value.data):
+            if isinstance(arg, (ast.BinOp, ast.Call)) or hasattr(arg, "kitty_number"):
+                # Scratch looks up written digits as a name first, and counts to a number that a block worked out.
+                number = self._new_block("operator_round")
+                self._literal_input(number, "NUM", "number", value.data)
+                return Value("block", number)
+        return value
 
     def _emit_proc_call(self, proc, call):
         return self._call_block(proc, self._bind_proc_args(proc, call), call)
@@ -6437,17 +6576,48 @@ class Target:
     def _apply_menu(self, block, scratch_name, menu, value, node):
         opcode, field = MENUS[menu]
         if value.kind == "lit":
-            if not isinstance(value.data, str):
-                self._error(node, "this menu needs text")
-            choice = _normalize_menu(menu, value.data)
+            choice = self._menu_choice(menu, value.data, node)
             shadow = self._new_block(opcode, shadow=True, parent=block)
             self.blocks[shadow]["fields"][field] = [choice, None]
             self.blocks[block]["inputs"][scratch_name] = [1, shadow]
             return
+        if menu in CHOICES:
+            behind = next(iter(CHOICES[menu].values()))
+        elif menu == "note":
+            behind = "60"
+        else:
+            behind = "_mouse_" if menu in {"goto", "point", "touching", "distance"} else ""
         shadow = self._new_block(opcode, shadow=True, parent=block)
-        self.blocks[shadow]["fields"][field] = ["_mouse_" if menu in {"goto", "point", "touching", "distance"} else "", None]
+        self.blocks[shadow]["fields"][field] = [behind, None]
         reporter = self._as_reporter(value, block, node)
         self.blocks[block]["inputs"][scratch_name] = [3, reporter, shadow]
+
+    def _menu_choice(self, menu, data, node):
+        """What Scratch keeps in this menu for a value written in the script."""
+        if menu in _NUMBERED_MENUS and _is_number(data):
+            return _format_number(data)
+        if menu == "key" and _is_number(data):
+            return self._key_from_code(data, node)
+        if menu == "note":
+            self._error(node, "a note is a number, such as 60 for middle C")
+        if not isinstance(data, str):
+            self._error(node, "this menu needs text")
+        choices = CHOICES.get(menu)
+        if choices is None:
+            return _normalize_menu(menu, data)
+        key = data.strip().lower().replace("_", " ")
+        for name, kept in choices.items():
+            if key in (name, kept.lower()):
+                return kept
+        self._error(node, f"unknown {menu.replace('_', ' ')} {data!r}. Use {', '.join(choices)}")
+
+    def _key_from_code(self, code, node):
+        """The key for a key code. Scratch reads codes from a variable, but keeps only names in the block itself."""
+        if code in _KEY_CODES:
+            return _KEY_CODES[code]
+        if 48 <= code <= 90 and code == int(code):
+            return chr(int(code)).lower()
+        self._error(node, f'{_format_number(code)} is not a key code. Use 32 for space, 37 to 40 for the arrows, or 48 to 90. For a number key, write "5"')
 
     def _apply_color(self, block, scratch_name, value, node):
         if value.kind == "lit":
@@ -6460,7 +6630,7 @@ class Target:
         kind = "index" if slot == "index" else slot
         primitive, default = _NUMBER_TYPES[kind]
         if value.kind == "lit":
-            if slot == "index" and isinstance(value.data, str) and value.data in {"last", "all", "random"}:
+            if slot == "index" and isinstance(value.data, str) and value.data in _INDEX_WORDS:
                 self.blocks[block]["inputs"][scratch_name] = [1, [primitive, value.data]]
                 return
             if not _is_number(value.data):
@@ -6616,6 +6786,11 @@ class Target:
                 if slot in {"variable", "list", "boolean"} or slot.startswith("field:"):
                     self._error(expr, f"{method} cannot be called on another sprite. Call it from that sprite's own script")
             values = self._bind_params(spec, expr)
+            for index, (param, value) in enumerate(zip(spec.params, values)):
+                menu = param[2].split(":", 1)[1] if param[2].startswith("menu:") else ""
+                if menu and value.kind == "lit":
+                    # The other sprite reads this from a variable, so it needs the value that Scratch keeps.
+                    values[index] = Value("lit", self._menu_choice(menu, value.data, expr))
             self.project.remote_uses.add((sprite_name, method))
             return self._remote_sequence(sprite_name, method, values, expr)
         if method in _OF_PROPERTIES:
@@ -6742,7 +6917,7 @@ class Target:
             values.append(item.value)
         if values[2] == 0:
             return False
-        return len(range(*values)) == 0
+        return not range(*values)
 
     def _is_range_call(self, node):
         if not isinstance(node, ast.Call):
@@ -7296,6 +7471,15 @@ class Target:
             ]
             test = self._compare_name(count, ast.Lt(), self._name(limit, stmt), stmt)
             return setup, test, list(stmt.body), [self._aug_by(count, self._const(1, stmt), stmt)]
+        if kind == "while_":
+            test = self._condition_arg(call)
+            if test is None:
+                self._error(stmt, "while_ needs a condition")
+            return [], test, list(stmt.body), []
+        if kind == "for_each":
+            count = f".n{number}"
+            test, start = self._for_each_parts(call, count, stmt)
+            return [self._assign_name(count, self._const(0, stmt), stmt)], test, [*start, *stmt.body], []
         self._error(stmt, "this loop cannot use break or continue")
 
     def _for_parts(self, stmt, number):
@@ -7603,7 +7787,7 @@ class Target:
         if value.kind == "lit" and isinstance(value.data, bool):
             self._error(node, "a list index is a whole number")
         if value.kind == "lit" and isinstance(value.data, str):
-            if allow_menu and value.data in {"last", "all", "random"}:
+            if allow_menu and value.data in _INDEX_WORDS:
                 return value
             self._error(node, "a list index is a whole number")
         if value.kind == "lit" and _is_number(value.data):
@@ -8730,7 +8914,7 @@ def _mutation(**fields):
 class _Do(ast.stmt):
     """A place in a loop for blocks that this file makes itself."""
 
-    def __init__(self, make):
+    def __init__(self, make=None):
         super().__init__()
         self.make = make
 
@@ -9000,7 +9184,7 @@ def _cblock_kind(stmt):
         name = func.id
     else:
         return None
-    if name in {"repeat", "forever", "repeat_until", "if_"}:
+    if name in kitty_syntax.LOOP_BLOCKS or name in {"if_", "all_at_once"}:
         return name
     return None
 
@@ -9433,7 +9617,7 @@ def _index_needs_length(value):
 def _loop_stmt(stmt):
     if isinstance(stmt, (ast.For, ast.While)):
         return True
-    return _cblock_kind(stmt) in {"repeat", "forever", "repeat_until"}
+    return _cblock_kind(stmt) in kitty_syntax.LOOP_BLOCKS
 
 
 def _direct_nodes(stmts, kinds, enter_loops, enter_try):
@@ -9524,7 +9708,7 @@ _TEXT_METHODS = {
 
 def _loop_can_return(stmt):
     kind = _cblock_kind(stmt)
-    if not (isinstance(stmt, (ast.While, ast.For)) or kind in {"repeat", "forever", "repeat_until"}):
+    if not (isinstance(stmt, (ast.While, ast.For)) or kind in kitty_syntax.LOOP_BLOCKS):
         return False
     return _contains_return(stmt.body)
 
@@ -9997,6 +10181,8 @@ def _fold_numbers(op, left, right):
 
 
 def _normalize_key(key):
+    if key == " ":
+        return "space"
     text = str(key).strip()
     lowered = text.lower()
     if lowered in _KEYS:
@@ -10006,12 +10192,14 @@ def _normalize_key(key):
 
 def _normalize_menu(menu, text):
     lowered = text.strip().lower()
-    if lowered in _SPECIAL_MENUS and menu in {"goto", "glide", "point", "touching", "distance", "clone", "object"}:
+    if menu == "point" and lowered in {"random direction", "random_direction"}:
+        return "_random_"
+    if lowered in _SPECIAL_MENUS and menu in {"goto", "glide", "point", "touching", "touching_hat", "distance", "clone", "object"}:
         if menu == "clone" and lowered not in {"myself"}:
             return text
         if menu == "object" and lowered not in {"stage"}:
             return text
-        if menu in {"goto", "glide", "point", "touching", "distance"} and lowered == "myself":
+        if menu in {"goto", "glide", "point", "touching", "touching_hat", "distance"} and lowered == "myself":
             return text
         return _SPECIAL_MENUS[lowered]
     if menu == "key":

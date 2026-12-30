@@ -26,8 +26,8 @@ import re
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from comp import _bitmap_info, _cloud_value_ok, _svg_center
-from kitty import BLOCKS
+from comp import CompileError, _bitmap_info, _cloud_value_ok, _normalize_field, _svg_center
+from kitty import BLOCKS, CHOICES
 
 
 def decomp(target, optional_directory=None, warnings=None):
@@ -502,7 +502,7 @@ def _empty_slot(input_name, boolean_inputs):
 
 def _wrap_number(value, input_name=None):
     text = "" if value is None else str(value)
-    if input_name == "INDEX" and text in {"last", "all", "random"}:
+    if input_name == "INDEX" and text in {"last", "all", "random", "any"}:
         return f"({text} v)"
     if text.strip() == "":
         return "()"
@@ -511,7 +511,7 @@ def _wrap_number(value, input_name=None):
 
 def _wrap_text(value, input_name=None):
     text = "" if value is None else str(value)
-    if input_name == "INDEX" and text in {"last", "all", "random"}:
+    if input_name == "INDEX" and text in {"last", "all", "random", "any"}:
         return f"({text} v)"
     if _looks_numeric(text):
         return f"({text.strip()})"
@@ -664,6 +664,7 @@ _SPECS = {
     "event_whenstageclicked": _spec("stack", "when stage clicked"),
     "event_whenbackdropswitchesto": _spec("stack", "when backdrop switches to {BACKDROP}"),
     "event_whengreaterthan": _spec("stack", "when {WHENGREATERTHANMENU} > {VALUE}"),
+    "event_whentouchingobject": _spec("stack", "when this sprite touches {TOUCHINGOBJECTMENU}"),
     "event_whenbroadcastreceived": _spec("stack", "when I receive {BROADCAST_OPTION}"),
     "event_broadcast": _spec("stack", "broadcast {BROADCAST_INPUT}"),
     "event_broadcastandwait": _spec("stack", "broadcast {BROADCAST_INPUT} and wait"),
@@ -679,6 +680,12 @@ _SPECS = {
     "control_start_as_clone": _spec("stack", "when I start as a clone"),
     "control_create_clone_of": _spec("stack", "create clone of {CLONE_OPTION}"),
     "control_delete_this_clone": _spec("stack", "delete this clone"),
+    "control_while": _spec("c", "while {CONDITION}", "CONDITION"),
+    "control_for_each": _spec("c", "for each {VARIABLE} in {VALUE}"),
+    "control_all_at_once": _spec("c", "all at once"),
+    "control_get_counter": _spec("reporter", "(counter)"),
+    "control_incr_counter": _spec("stack", "increment counter"),
+    "control_clear_counter": _spec("stack", "clear counter"),
     # Sensing
     "sensing_touchingobject": _spec("boolean", "<touching {TOUCHINGOBJECTMENU}?>"),
     "sensing_touchingcolor": _spec("boolean", "<touching color {COLOR}?>"),
@@ -692,6 +699,7 @@ _SPECS = {
     "sensing_mousey": _spec("reporter", "(mouse y)"),
     "sensing_setdragmode": _spec("stack", "set drag mode {DRAG_MODE}"),
     "sensing_loudness": _spec("reporter", "(loudness)"),
+    "sensing_loud": _spec("boolean", "<loud?>"),
     "sensing_timer": _spec("reporter", "(timer)"),
     "sensing_resettimer": _spec("stack", "reset timer"),
     "sensing_of": _spec("reporter", "({PROPERTY} of {OBJECT})"),
@@ -749,6 +757,8 @@ _SPECS = {
     "pen_setPenSizeTo": _spec("stack", "set pen size to {SIZE}"),
     "pen_changePenHueBy": _spec("stack", "change pen color by {HUE}"),
     "pen_setPenHueToNumber": _spec("stack", "set pen color to {HUE}"),
+    "pen_changePenShadeBy": _spec("stack", "change pen shade by {SHADE}"),
+    "pen_setPenShadeToNumber": _spec("stack", "set pen shade to {SHADE}"),
     # Music
     "music_playDrumForBeats": _spec("stack", "play drum {DRUM} for {BEATS} beats"),
     "music_midiPlayDrumForBeats": _spec("stack", "play drum {DRUM} for {BEATS} beats"),
@@ -759,6 +769,25 @@ _SPECS = {
     "music_setTempo": _spec("stack", "set tempo to {TEMPO}"),
     "music_changeTempo": _spec("stack", "change tempo by {TEMPO}"),
     "music_getTempo": _spec("reporter", "(tempo)"),
+    # Video
+    "videoSensing_whenMotionGreaterThan": _spec("stack", "when video motion > {REFERENCE}"),
+    "videoSensing_videoOn": _spec("reporter", "(video {ATTRIBUTE} on {SUBJECT})"),
+    "videoSensing_videoToggle": _spec("stack", "turn video {VIDEO_STATE}"),
+    "videoSensing_setVideoTransparency": _spec("stack", "set video transparency to {TRANSPARENCY}"),
+    # LEGO WeDo 2.0
+    "wedo2_motorOnFor": _spec("stack", "turn {MOTOR_ID} on for {DURATION} seconds"),
+    "wedo2_motorOn": _spec("stack", "turn {MOTOR_ID} on"),
+    "wedo2_motorOff": _spec("stack", "turn {MOTOR_ID} off"),
+    "wedo2_startMotorPower": _spec("stack", "set {MOTOR_ID} power to {POWER}"),
+    "wedo2_setMotorDirection": _spec("stack", "set {MOTOR_ID} direction to {MOTOR_DIRECTION}"),
+    "wedo2_setLightHue": _spec("stack", "set light color to {HUE}"),
+    "wedo2_playNoteFor": _spec("stack", "play note {NOTE} for {DURATION} seconds"),
+    "wedo2_whenDistance": _spec("stack", "when distance {OP} {REFERENCE}"),
+    "wedo2_whenTilted": _spec("stack", "when tilted {TILT_DIRECTION_ANY}"),
+    "wedo2_getDistance": _spec("reporter", "(distance)"),
+    "wedo2_isTilted": _spec("boolean", "<tilted {TILT_DIRECTION_ANY}?>"),
+    "wedo2_getTiltAngle": _spec("reporter", "(tilt angle {TILT_DIRECTION})"),
+    "coreExample_exampleOpcode": _spec("reporter", "(example block)"),
 }
 
 
@@ -838,6 +867,8 @@ _MENU_VALUES = {
     "_stage_": "stage",
     "_edge_": "edge",
 }
+# Outside a custom block, TurboWarp answers these two. In Scratch they are always false.
+_TURBOWARP = {"is turbowarp?": "kitty.is_turbowarp()", "is compiled?": "kitty.is_compiled()"}
 _MATH_CALLS = {
     "abs": "abs", "floor": "kitty.floor", "ceiling": "kitty.ceiling", "sqrt": "kitty.sqrt",
     "sin": "kitty.sin", "cos": "kitty.cos", "tan": "kitty.tan", "asin": "kitty.asin", "acos": "kitty.acos",
@@ -847,10 +878,12 @@ _BOOLEAN_OPCODES = {
     "operator_gt", "operator_lt", "operator_equals", "operator_and", "operator_or", "operator_not",
     "operator_contains", "data_listcontainsitem", "sensing_touchingobject", "sensing_touchingcolor",
     "sensing_coloristouchingcolor", "sensing_keypressed", "sensing_mousedown", "argument_reporter_boolean",
+    "sensing_loud", "wedo2_isTilted",
 }
 _HATS = {
     "event_whenflagclicked", "event_whenkeypressed", "event_whenthisspriteclicked", "event_whenstageclicked",
     "event_whenbackdropswitchesto", "event_whengreaterthan", "event_whenbroadcastreceived", "control_start_as_clone",
+    "event_whentouchingobject", "videoSensing_whenMotionGreaterThan", "wedo2_whenDistance", "wedo2_whenTilted",
 }
 # kitty.<name> blocks by opcode. A few opcodes share one block with a fixed field.
 _BY_OPCODE = {}
@@ -970,6 +1003,11 @@ def _identifier(text):
     return re.sub(r"_+", "_", "".join(chars)).strip("_")
 
 
+def _commented(lines):
+    """Block text as Python comments. Text in a block can hold line breaks of its own."""
+    return [f"#     {piece}".rstrip() for line in lines for piece in (line.splitlines() or [""])]
+
+
 def _comment_lines(text, pad):
     lines = str(text).splitlines() or [""]
     return [f"{pad}# {line}".rstrip() for line in lines]
@@ -1026,6 +1064,7 @@ class _ProjectWriter:
     def __init__(self, project, archive, source_name):
         self.targets = [item for item in project.get("targets") or [] if isinstance(item, dict)]
         self.stage = next((item for item in self.targets if item.get("isStage")), None)
+        self.extensions = {str(item) for item in project.get("extensions") or []}
         self.archive = archive
         self.available = set(archive.namelist())
         self.source_name = source_name
@@ -1269,6 +1308,11 @@ class _TargetWriter:
         if self.is_stage:
             number("volume", target.get("volume"), 100)
             number("tempo", target.get("tempo"), 60)
+            if "videoSensing" in self.project.extensions:
+                state = next((name for name, kept in CHOICES["video_state"].items() if kept == target.get("videoState")), "on")
+                if state != "on":
+                    args.append(f"video={_py_str(state)}")
+                number("video_transparency", target.get("videoTransparency"), 50)
             return args
         number("x", target.get("x"), 0)
         number("y", target.get("y"), 0)
@@ -1334,7 +1378,7 @@ class _TargetWriter:
             if not lines:
                 lines.append("# Blocks that are not under a hat block. Scratch never runs them.")
             lines.append("#")
-            lines.extend(f"#     {line}".rstrip() for line in text)
+            lines.extend(_commented(text))
         return lines
 
     def _floating_lines(self):
@@ -1392,7 +1436,7 @@ class _TargetWriter:
         except _Unsupported as exc:
             self._warn(str(exc))
             lines = [f"# Not decompiled, {exc}:"]
-            lines.extend(f"#     {line}".rstrip() for line in self.text._chain(block_id, 0))
+            lines.extend(_commented(self.text._chain(block_id, 0)))
             return "\n".join(lines)
         name = self.names.claim(stem, "script")
         self.assigned = set()
@@ -1427,15 +1471,28 @@ class _TargetWriter:
             return "@kitty.when_cloned", "on_clone_start"
         if opcode == "event_whengreaterthan":
             kind = "loudness" if str(self._field(block, "WHENGREATERTHANMENU")).upper() == "LOUDNESS" else "timer"
-            found, data = self._input(block, "VALUE")
-            if found == "lit":
-                value = _number_literal(data[1] if len(data) > 1 else 0)[0]
-            elif found == "shadow":
-                value = _number_literal(_first_field(data))[0]
-            else:
-                raise _Unsupported(f"a when {kind} > hat with a changing value")
-            return f"@kitty.when_{kind}({value})", f"on_{kind}"
+            return f"@kitty.when_{kind}({self._hat_number(block, 'VALUE', kind)})", f"on_{kind}"
+        if opcode == "event_whentouchingobject":
+            target = str(self._field(block, "TOUCHINGOBJECTMENU"))
+            target = _MENU_VALUES.get(target, target)
+            return f"@kitty.when_touching({_py_str(target)})", f"on_touching_{target}"
+        if opcode == "videoSensing_whenMotionGreaterThan":
+            return f"@kitty.when_video_motion({self._hat_number(block, 'REFERENCE', 'video motion')})", "on_video_motion"
+        if opcode == "wedo2_whenDistance":
+            compare = self._choice("compare", self._field(block, "OP"))[0]
+            return f"@kitty.when_wedo_distance({compare}, {self._hat_number(block, 'REFERENCE', 'distance')})", "on_wedo_distance"
+        if opcode == "wedo2_whenTilted":
+            return f"@kitty.when_wedo_tilted({self._choice('tilted', self._field(block, 'TILT_DIRECTION_ANY'))[0]})", "on_wedo_tilted"
         raise _Unsupported(f"the hat block {opcode} has no Kitty decorator")
+
+    def _hat_number(self, block, name, kind):
+        found, data = self._input(block, name)
+        if found not in ("lit", "shadow"):
+            raise _Unsupported(f"a when {kind} > hat with a changing value")
+        raw = _first_field(data) if found == "shadow" else data[1] if len(data) > 1 else 0
+        if math.isinf(_js_number(raw) or 0):
+            raise _Unsupported(f"a when {kind} > hat with the value {raw}")
+        return _number_literal(raw)[0]
 
     # -- statements ----------------------------------------------------------
 
@@ -1466,7 +1523,7 @@ class _TargetWriter:
             except _Unsupported as exc:
                 self._warn(str(exc))
                 lines = [f"{pad}# Not decompiled, {exc}:"]
-                lines.extend(f"{pad}#     {line}".rstrip() for line in self.text._statement(block_id, block, 0))
+                lines.extend(pad + line for line in _commented(self.text._statement(block_id, block, 0)))
             notes = self.pending[-1]
         finally:
             self.pending.pop()
@@ -1500,13 +1557,13 @@ class _TargetWriter:
             return [f"{pad}while {test}:"] + self._body(block, "SUBSTACK", indent)
         if opcode == "control_while":
             test = self._header(lambda: self._condition(block, "CONDITION"), ("False", _ATOM), "The loop test")
-            return [f"{pad}while {test[0]}:"] + self._body(block, "SUBSTACK", indent)
+            return [f"{pad}with kitty.while_({test[0]}):"] + self._body(block, "SUBSTACK", indent)
         if opcode == "control_for_each":
-            var = self._ref_field(block, "VARIABLE", False, assign=True)
-            count = self._number(block, "VALUE")
-            return [f"{pad}for {var} in range(1, {_wrap(count, _ADD)} + 1):"] + self._body(block, "SUBSTACK", indent)
+            var = self._ref_field(block, "VARIABLE", False)
+            count = self._header(lambda: self._number(block, "VALUE"), ("0", _ATOM), "The number of times")
+            return [f"{pad}with kitty.for_each({var}, {count[0]}):"] + self._body(block, "SUBSTACK", indent)
         if opcode == "control_all_at_once":
-            return self._chain(self._substack(block, "SUBSTACK"), indent)
+            return [f"{pad}with kitty.all_at_once():"] + self._body(block, "SUBSTACK", indent)
         if opcode == "data_setvariableto":
             value = self._text(block, "VALUE")
             var = self._ref_field(block, "VARIABLE", False, assign=True)
@@ -1627,12 +1684,28 @@ class _TargetWriter:
             raise _Unsupported("a round value in a condition slot")
         return self._reporter(data)
 
-    def _menu(self, block, name):
+    def _choice(self, menu, value):
+        """A menu with fixed choices: the name Kitty has for the value that Scratch keeps."""
+        text = str(value)
+        for name, kept in CHOICES.get(menu, {}).items():
+            if text == kept:
+                return _py_str(name), _ATOM
+        if menu in ("drum", "instrument", "note"):
+            return _number_literal(text)
+        raise _Unsupported(f"the choice {text!r}")
+
+    def _menu(self, block, name, menu=""):
         found, data = self._input(block, name)
+        if (menu in CHOICES or menu == "note") and found in ("empty", "shadow", "lit"):
+            if found == "shadow":
+                return self._choice(menu, _first_field(data))
+            return self._choice(menu, data[1] if found == "lit" and len(data) > 1 else "")
         if found == "empty":
             return '""', _ATOM
         if found == "shadow":
             value = str(_first_field(data))
+            if menu == "point" and value == "_random_":
+                return '"random direction"', _ATOM
             return _py_str(_MENU_VALUES.get(value, value)), _ATOM
         if found == "lit":
             return _py_str(data[1] if len(data) > 1 else ""), _ATOM
@@ -1723,14 +1796,18 @@ class _TargetWriter:
         if slot == "color":
             return self._color(block, scratch)
         if slot.startswith("menu:"):
-            return self._menu(block, scratch)
+            return self._menu(block, scratch, slot.split(":", 1)[1])
         if slot.startswith("field:"):
             value = str(self._field(block, scratch))
             kind = slot.split(":", 1)[1]
             if kind in ("effect", "sound_effect", "current"):
                 value = value.lower()
-            elif kind == "stop" and value.startswith("other scripts"):
+            elif kind == "stop" and value == "other scripts in sprite":
                 value = "other scripts"
+            try:
+                _normalize_field(slot, value, None)
+            except CompileError:
+                raise _Unsupported(f"the {kind.replace('_', ' ')} choice {value!r}, which is not one of Scratch's own") from None
             return _py_str(value), _ATOM
         if slot == "variable":
             return self._ref_field(block, scratch, False), _ATOM
@@ -1761,6 +1838,8 @@ class _TargetWriter:
             name = str(self._field(block, "VALUE"))
             if name in self.params:
                 return self.params[name], _ATOM
+            if opcode == "argument_reporter_boolean" and name.lower() in _TURBOWARP:
+                return _TURBOWARP[name.lower()], _ATOM
             return ("False" if opcode == "argument_reporter_boolean" else "0"), _ATOM
         if opcode in _ARITHMETIC:
             symbol, prec, call = _ARITHMETIC[opcode]
@@ -1821,8 +1900,8 @@ class _TargetWriter:
             raw = ""
         if raw is not None:
             text = str(raw).strip()
-            if text in ("last", "all", "random"):
-                return "menu", text
+            if text in ("last", "all", "random", "any"):
+                return "menu", "random" if text == "any" else text
             number = _js_number(text)
             return "number", math.floor(number) if number is not None and math.isfinite(number) else 0
         if found == "block":

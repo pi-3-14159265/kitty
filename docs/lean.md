@@ -80,7 +80,9 @@ these is true:
 - It can pause. The calls that pause are `kitty.wait`, `kitty.wait_until`,
   `kitty.ask`, `kitty.broadcast_and_wait`, `kitty.glide_to`,
   `kitty.glide_to_xy`, `kitty.say_for`, `kitty.think_for`,
-  `kitty.play_until_done`, and `kitty.switch_backdrop_and_wait`.
+  `kitty.play_until_done`, `kitty.switch_backdrop_and_wait`, the
+  [Music](music.md) blocks that take beats, and the [WeDo](wedo.md) blocks
+  that send something to the hub.
   `@kitty.block(warp=False)` pauses too, because the screen draws between
   its blocks and another script can run. The same is true for
   `@kitty.number(warp=False)` and `@kitty.boolean(warp=False)`.

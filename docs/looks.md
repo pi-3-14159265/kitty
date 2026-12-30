@@ -49,7 +49,7 @@ kitty.think_for("hmm", 2)
 
 Switch to a costume on this sprite.
 
-**costume:** the costume's name.
+**costume:** the costume's name, `next costume`, or `previous costume`. A number that no costume is named after counts from 1.
 
 ```python
 kitty.switch_costume("sitting")
@@ -67,7 +67,7 @@ kitty.next_costume()
 
 Switch the stage's backdrop.
 
-**backdrop:** the backdrop's name.
+**backdrop:** the backdrop's name, `next backdrop`, `previous backdrop`, or `random backdrop`. A number that no backdrop is named after counts from 1.
 
 ```python
 kitty.switch_backdrop("beach")
@@ -77,7 +77,7 @@ kitty.switch_backdrop("beach")
 
 Switch the backdrop and wait for scripts that start because of that switch.
 
-**backdrop:** the backdrop's name.
+**backdrop:** the backdrop's name, `next backdrop`, `previous backdrop`, or `random backdrop`. A number that no backdrop is named after counts from 1.
 
 ```python
 kitty.switch_backdrop_and_wait("beach")

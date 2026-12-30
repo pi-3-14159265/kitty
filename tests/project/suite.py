@@ -36,6 +36,9 @@ acc = 0
 target = None
 landed = ""
 noted = ""
+lap = 0
+rounds = 4
+edges = 0
 
 
 def expect(name, ok: bool):
@@ -1580,6 +1583,176 @@ def run_sensing():
     expect("user", name == name)
 
 
+def lap_text(skip, stop):
+    lane = 0
+    seen = ""
+    with kitty.for_each(lane, 9):
+        if lane == skip:
+            continue
+        if lane == stop:
+            break
+        seen = kitty.join(seen, lane)
+    return seen
+
+
+def lap_find(wanted):
+    lane = 0
+    with kitty.for_each(lane, 5):
+        with kitty.all_at_once():
+            if lane == wanted:
+                return lane * 10
+    return -1
+
+
+def limit_of():
+    return 3
+
+
+@kitty.block(warp=False)
+def run_hidden():
+    """Blocks that Scratch 3.0 runs and does not show, and values its menus do not offer.
+
+    The screen refreshes, so the touching hat gets its turn during a wait.
+    """
+    global area, lap, rounds
+    area = "hidden"
+    seen = ""
+    with kitty.for_each(lap, rounds):
+        seen = kitty.join(seen, lap)
+        if lap == 2:
+            rounds = 5
+    expect("for each", seen == "12345")
+    expect("for each after", lap == 5)
+    expect("for each local", lap_text(2, 5) == "134")
+    expect("for each return", lap_find(3) == 30 and lap_find(8) == -1)
+    n = 0
+    for _ in range(1000000000000000000000000000000):
+        n += 1
+        if n == 3:
+            break
+    expect("repeat huge", n == 3)
+    n = 0
+    with kitty.while_(n < 4):
+        n += 1
+    expect("while", n == 4)
+    with kitty.while_(n > limit_of()):
+        n -= 1
+    expect("while call", n == 3)
+    with kitty.while_(True):
+        n += 1
+        if n < 6:
+            continue
+        break
+    expect("while break", n == 6)
+    kitty.clear_counter()
+    with kitty.repeat(3):
+        kitty.increment_counter()
+    expect("counter", kitty.counter() == 3)
+    expect("counter add", kitty.counter() + 1 == 4)
+    kitty.clear_counter()
+    expect("counter clear", kitty.counter() == 0)
+    # Scratch can read the microphone again between two blocks, so one try is not enough.
+    agree = 0
+    for _ in range(5):
+        if kitty.loud() == (kitty.loudness() > 10):
+            agree += 1
+    expect("loud", agree > 0)
+    expect("stage name", kitty.stage_name() == "Stage")
+    n = 1
+    if kitty.is_turbowarp() or kitty.is_compiled():
+        n = 2
+    expect("not turbowarp", n == 1)
+    expect("keys", not (kitty.key_pressed("/") or kitty.key_pressed(65) or kitty.key_pressed(" ")))
+    kitty.switch_costume("previous costume")
+    kitty.switch_costume("next costume")
+    kitty.switch_costume(1)
+    expect("costume 1", kitty.costume_number() == 1)
+    kitty.switch_backdrop("next backdrop")
+    kitty.switch_backdrop("previous backdrop")
+    expect("backdrop 1", kitty.property_of("background #", "stage") == 1)
+    kitty.set_size(float("inf"))
+    expect("size inf", kitty.size() > 100)
+    kitty.set_size(50)
+    kitty.point_in_direction(90)
+    n = 0
+    while kitty.direction() == 90 and n < 50:
+        kitty.point_towards("random direction")
+        n += 1
+    expect("random direction", kitty.direction() != 90)
+    kitty.point_in_direction(90)
+    printed.clear()
+    printed.append("a")
+    kitty.insert("b", "any", printed)
+    kitty.delete("any", printed)
+    expect("any", len(printed) == 1)
+    printed.clear()
+    kitty.go_to_xy(0, 0)
+    kitty.wait(0.1)
+    before = edges
+    kitty.go_to_xy(240, 0)
+    kitty.wait(0.1)
+    expect("when touching", edges == before + 1)
+    kitty.go_to_xy(0, 0)
+
+
+@kitty.block(warp=False)
+def run_pen_shades():
+    global area
+    area = "shades"
+    # Away from the other sprites, which would cover the dots.
+    kitty.go_to_xy(-150, 100)
+    kitty.erase_all()
+    kitty.set_pen_size(60)
+    kitty.set_pen_hue(0)
+    kitty.set_pen_shade(50)
+    kitty.pen_down()
+    kitty.pen_up()
+    kitty.wait(0)
+    expect("hue 0", kitty.touching_color("#ff0000"))
+    kitty.change_pen_shade(40)
+    kitty.pen_down()
+    kitty.pen_up()
+    kitty.wait(0)
+    expect("shade 90", not kitty.touching_color("#ff0000"))
+    kitty.set_pen_shade(50)
+    kitty.set_pen_hue(120)
+    kitty.change_pen_color(80)
+    kitty.pen_down()
+    kitty.pen_up()
+    kitty.wait(0)
+    expect("hue 200", kitty.touching_color("#ff0000"))
+    kitty.erase_all()
+    kitty.go_to_xy(0, 0)
+
+
+def run_music():
+    global area
+    area = "music"
+    kitty.set_tempo(9999)
+    expect("tempo most", kitty.tempo() == 500)
+    kitty.change_tempo(-9999)
+    expect("tempo least", kitty.tempo() == 20)
+    kitty.set_tempo(300)
+    expect("tempo", kitty.tempo() == 300)
+    kitty.set_instrument("flute")
+    kitty.reset_timer()
+    kitty.play_drum("snare drum", 0.5)
+    kitty.play_drum(3, 0.5)
+    kitty.play_note(60, 0.5)
+    kitty.rest(0.5)
+    kitty.set_midi_instrument(1)
+    kitty.play_midi_drum(38, 0.5)
+    # Two and a half beats at 300 a minute are half a second.
+    expect("beats", kitty.timer() > 0.45 and kitty.timer() < 3)
+    kitty.set_tempo(60)
+
+
+@kitty.when_touching("edge")
+def edge_hat():
+    global edges
+    edges += 1
+
+
 def run_sprites():
     global area
     area = "sprites"
@@ -1689,6 +1862,9 @@ expect("lam bool", shown == 1)
 run_motion()
 run_looks()
 run_sensing()
+run_hidden()
+run_pen_shades()
+run_music()
 run_sprites()
 run_events()
 run_async()

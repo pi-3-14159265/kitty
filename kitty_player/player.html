@@ -198,6 +198,50 @@
   } catch (error) {
     console.warn("Sound is off:", error);
   }
+
+  // The camera, for the video blocks. The browser asks before a project can use it.
+  vm.setVideoProvider((() => {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    const picture = document.createElement("canvas");
+    const pen = picture.getContext("2d", { willReadFrequently: true });
+    let wanted = false;
+    let opening = null;
+    let stream = null;
+    function close() {
+      if (stream) stream.getTracks().forEach(track => track.stop());
+      stream = opening = video.srcObject = null;
+    }
+    async function open() {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 480 } } });
+        if (!wanted) { close(); return; }
+        video.srcObject = stream;
+        await video.play();
+      } catch (error) {
+        close();
+        if (wanted) console.warn("The camera is off:", error);
+      }
+    }
+    return {
+      enableVideo() {
+        wanted = true;
+        return opening || (opening = open());
+      },
+      disableVideo() {
+        wanted = false;
+        if (stream) close();
+      },
+      getFrame({ dimensions: [width, height], mirror, format }) {
+        if (!stream || !video.videoWidth) return null;
+        if (picture.width !== width || picture.height !== height) { picture.width = width; picture.height = height; }
+        pen.setTransform(mirror ? -1 : 1, 0, 0, 1, mirror ? width : 0, 0);
+        pen.drawImage(video, 0, 0, width, height);
+        return format === "canvas" ? picture : pen.getImageData(0, 0, width, height);
+      },
+    };
+  })());
   window.vm = vm;
   window.renderer = renderer;
   layout();
@@ -248,6 +292,10 @@
     event_whenbroadcastreceived: fields => `when I receive [${fields.BROADCAST_OPTION}]`,
     event_whenbackdropswitchesto: fields => `when backdrop switches to [${fields.BACKDROP}]`,
     event_whengreaterthan: fields => `when [${fields.WHENGREATERTHANMENU}] >`,
+    event_whentouchingobject: () => "when this sprite touches something",
+    videoSensing_whenMotionGreaterThan: () => "when video motion >",
+    wedo2_whenDistance: () => "when distance",
+    wedo2_whenTilted: () => "when tilted",
     control_start_as_clone: () => "when I start as a clone",
   };
   const startHats = vm.runtime.startHats.bind(vm.runtime);

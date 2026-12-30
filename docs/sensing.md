@@ -74,7 +74,7 @@ age = int(kitty.answer())
 
 True while a key is down.
 
-**key:** `space`, `up arrow`, `down arrow`, `left arrow`, `right arrow`, `enter`, `any`, or a letter or digit. `up`, `down`, `left`, and `right` are the arrow keys.
+**key:** `space`, `up arrow`, `down arrow`, `left arrow`, `right arrow`, `enter`, `any`, a letter, a digit, or a symbol such as `/`. `up`, `down`, `left`, and `right` are the arrow keys.
 
 ```python
 if kitty.key_pressed("space"):

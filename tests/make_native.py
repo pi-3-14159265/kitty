@@ -7,9 +7,9 @@ compiler never writes: custom blocks with and without screen refresh, list
 blocks that count from 1, an extension block, a cloud variable, comments,
 off-center costumes, a hidden sprite, and a start backdrop.
 
-tests/native.sb3 is this project after the Scratch VM (scratch-vm 5.0.300)
-loaded it and saved it with vm.saveProjectSb3(), so it is in the exact form
-Scratch writes. tests/run.py decompiles it and builds the result again.
+tests/native.sb3 is this project after the Scratch VM in kitty_player
+(scratch-vm 4.8.114) loaded it and saved it with vm.saveProjectSb3(), so it is
+in the exact form Scratch writes. tests/run.py decompiles it and builds the result again.
 """
 import hashlib
 import json
@@ -214,6 +214,7 @@ walk_call_block = b.new("procedures_call", {"aSteps": ("text", "5"), "aFast": ("
 seen_of_helper = b.new("sensing_of", {"OBJECT": ("menu", "sensing_of_object_menu", "OBJECT", "Helper")}, {"PROPERTY": ["seen", None]})
 x_of_stage = b.new("sensing_of", {"OBJECT": ("menu", "sensing_of_object_menu", "OBJECT", "_stage_")}, {"PROPERTY": ["backdrop name", None]})
 drum = b.new("music_playDrumForBeats", {"DRUM": ("menu", "music_menu_DRUM", "DRUM", "1"), "BEATS": ("num", 0.25)})
+voice = b.new("text2speech_setVoiceBlock", {"VOICE": ("menu", "text2speech_menu_voices", "voices", "SQUEAK")})
 green = [
     b.new("event_whenflagclicked"),
     b.new("motion_gotoxy", {"X": ("num", -100), "Y": ("num", 50)}),
@@ -248,6 +249,7 @@ green = [
     b.new("control_wait_until", {"CONDITION": ("bool", b.new("operator_gt", {"OPERAND1": ("var", "score", "vScore"), "OPERAND2": ("text", "0")}))}),
     log(("rep", b.join(("text", "score "), ("var", "score", "vScore")))),
     drum,
+    voice,
     b.new("looks_switchcostumeto", {"COSTUME": ("menu", "looks_costume", "COSTUME", "hero")}),
     b.new("looks_setsizeto", {"SIZE": ("num", 120)}),
     b.new("motion_pointindirection", {"DIRECTION": ("num", 90)}),
@@ -319,7 +321,7 @@ monitors = [
     {"id": "lBag", "mode": "list", "opcode": "data_listcontents", "params": {"LIST": "bag"}, "spriteName": "Hero",
      "value": [], "width": 0, "height": 0, "x": 5, "y": 40, "visible": True},
 ]
-project = {"targets": targets, "monitors": monitors, "extensions": ["music"],
+project = {"targets": targets, "monitors": monitors, "extensions": ["music", "text2speech"],
            "meta": {"semver": "3.0.0", "vm": "0.2.0", "agent": "fixture"}}
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as archive:
     archive.writestr("project.json", json.dumps(project))

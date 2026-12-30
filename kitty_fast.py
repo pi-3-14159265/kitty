@@ -24,8 +24,11 @@ import math
 # Blocks that hand the turn to other scripts. Code around them stays in its own custom block.
 _WAITS = {
     "wait", "wait_until", "ask", "broadcast_and_wait", "glide_to", "glide_to_xy", "say_for", "think_for",
-    "play_until_done", "switch_backdrop_and_wait",
+    "play_until_done", "switch_backdrop_and_wait", "play_drum", "play_midi_drum", "play_note", "rest",
+    "wedo_motor_on_for", "wedo_motor_on", "wedo_motor_off", "wedo_motor_power", "wedo_motor_direction", "wedo_light", "wedo_note",
 }
+# Blocks that take a variable and change it.
+_SETTERS = {"set", "change", "for_each"}
 _LOOPS = (ast.For, ast.While, ast.With, ast.Try)
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _COMPS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
@@ -66,7 +69,9 @@ def _const(value, source):
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value < 0:
         inner = ast.copy_location(ast.Constant(value=-value), source)
         return ast.copy_location(ast.UnaryOp(op=ast.USub(), operand=inner), source)
-    return ast.copy_location(ast.Constant(value=value), source)
+    made = ast.copy_location(ast.Constant(value=value), source)
+    made.kitty_number = True  # Scratch would work this number out, which a costume menu can tell from written digits
+    return made
 
 
 def _value_of(node):
@@ -114,6 +119,18 @@ def _stored_names(nodes):
         elif isinstance(node, _SCOPES[:3]):
             found.add(node.name)
     return found
+
+
+def _set_by_block(node):
+    """What kitty.set, kitty.change, or kitty.for_each changes here: "score", ".score" for self.score, or None."""
+    if not isinstance(node, ast.Call) or getattr(node.func, "attr", getattr(node.func, "id", None)) not in _SETTERS:
+        return None
+    if len(node.args) + len(node.keywords) != 2:
+        return None  # Python's own set(items)
+    given = node.args[0] if node.args else next((item.value for item in node.keywords if item.arg == "variable"), None)
+    if isinstance(given, ast.Attribute):
+        return "." + given.attr
+    return given.id if isinstance(given, ast.Name) else None
 
 
 def _always_returns(stmts):
@@ -450,7 +467,7 @@ class Optimizer:
                         calls.add(callee)
                     label = getattr(node.func, "attr", getattr(node.func, "id", None))
                     owner = getattr(getattr(node.func, "value", None), "id", None)
-                    if label in _WAITS or owner in self.waits_on or hasattr(node, "kitty_wait"):
+                    if (label in _WAITS and not callee) or owner in self.waits_on or hasattr(node, "kitty_wait"):
                         self.waiting.add(name)
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in info.globals:
                     writes.add(node.id)
@@ -460,6 +477,8 @@ class Optimizer:
                     writes.add("[]")
                 if isinstance(node, ast.Call) and (isinstance(node.func, ast.Attribute) or not self._callee(node) and self._calls_out(node)):
                     writes.add("[]")  # a list method, or a block that can move the sprite
+                if _set_by_block(node):
+                    writes.add(_set_by_block(node))
             self.edges[name] = calls
             self.writes[name] = writes
         for stmt in self.stmts:
@@ -533,6 +552,7 @@ class Optimizer:
                     for arg in [*node.args, *[item.value for item in node.keywords]]:
                         if isinstance(arg, ast.Name):
                             fixed.pop(arg.id, None)
+                fixed.pop(_set_by_block(node), None)
         if not fixed:
             return
         for stmt in self.stmts:

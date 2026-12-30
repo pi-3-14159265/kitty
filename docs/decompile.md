@@ -123,17 +123,18 @@ Kitty has no Python for some blocks. The decompiler keeps each one as a
 comment where it was, and warns about it:
 
 ```text
-warning: sprite Cat: music_playDrumForBeats has no Kitty block
+warning: sprite Cat: text2speech_speakAndWaitBlock has no Kitty block
 ```
 
 ```python
-    # Not decompiled, music_playDrumForBeats has no Kitty block:
-    #     play drum [1 v] for (0.25) beats
+    # Not decompiled, text2speech_speakAndWaitBlock has no Kitty block:
+    #     speak [hello]
 ```
 
-- Blocks from extensions other than Pen, such as Music, Video Sensing, and Text to Speech.
+- Blocks from extensions other than Pen, Music, Video Sensing, and LEGO WeDo 2.0, such as Text to Speech.
+- Hidden blocks that [do nothing](hidden-blocks.md#what-kitty-leaves-out).
 - A broadcast whose message is a block, not typed text.
-- A `when loudness >` or `when timer >` hat whose value is a block.
+- A hat that waits for a number, such as `when loudness >` or `when timer >`, whose value is empty or a block.
 - Scripts with no hat block. Scratch never runs them either.
 
 Scratch comments become Python comments.

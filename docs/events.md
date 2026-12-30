@@ -16,7 +16,7 @@ def start():
 
 Run this function when a key is pressed.
 
-**key:** `space`, `up arrow`, `down arrow`, `left arrow`, `right arrow`, `enter`, `any`, or a letter or digit. `up`, `down`, `left`, and `right` are the arrow keys.
+**key:** `space`, `up arrow`, `down arrow`, `left arrow`, `right arrow`, `enter`, `any`, a letter, a digit, or a symbol such as `/`. `up`, `down`, `left`, and `right` are the arrow keys.
 
 ```python
 @kitty.when_key("space")
@@ -175,3 +175,9 @@ A class that inherits `kitty.Sprite` is a sprite. See [Sprites](sprites.md#sprit
 ### kitty.Stage
 
 A class that inherits `kitty.Stage` is the stage. Backdrop declarations belong here. See [Sprites](sprites.md#sprites).
+
+### More hats
+
+- `@kitty.when_touching("edge")` is a [hidden block](hidden-blocks.md#kittywhen_touching).
+- `@kitty.when_video_motion(10)` is on the [Video](video.md#kittywhen_video_motion) page.
+- `@kitty.when_wedo_distance("<", 5)` and `@kitty.when_wedo_tilted("up")` are on the [LEGO WeDo 2.0](wedo.md#kittywhen_wedo_distance) page.

@@ -4,7 +4,7 @@
 
 Play a sound and wait until it finishes.
 
-**sound:** the sound's name.
+**sound:** the sound's name. A number that no sound is named after counts from 1.
 
 ```python
 kitty.play_until_done("meow")
@@ -14,7 +14,7 @@ kitty.play_until_done("meow")
 
 Start a sound and keep going.
 
-**sound:** the sound's name.
+**sound:** the sound's name. A number that no sound is named after counts from 1.
 
 ```python
 kitty.start_sound("meow")

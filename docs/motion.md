@@ -151,9 +151,9 @@ kitty.point_in_direction(90)
 
 ### kitty.point_towards
 
-Point towards a target. There is no random position on this block.
+Point towards a target.
 
-**target:** `mouse-pointer`, or a sprite name.
+**target:** `mouse-pointer`, a sprite name, or `random direction`.
 
 ```python
 kitty.point_towards("mouse-pointer")

@@ -141,16 +141,32 @@ BLOCKS = {
     "change_volume": _spec("sound_changevolumeby", "stack", [_param("amount", "VOLUME", "number")], "change volume by (amount)"),
     "set_volume": _spec("sound_setvolumeto", "stack", [_param("percent", "VOLUME", "number")], "set volume to (percent) %"),
     "volume": _spec("sound_volume", "reporter", [], "(volume)"),
+    # Music
+    "play_drum": _spec("music_playDrumForBeats", "stack", [_param("drum", "DRUM", "menu:drum"), _param("beats", "BEATS", "number")], "play drum [drum] for (beats) beats", "music"),
+    "rest": _spec("music_restForBeats", "stack", [_param("beats", "BEATS", "number")], "rest for (beats) beats", "music"),
+    "play_note": _spec("music_playNoteForBeats", "stack", [_param("note", "NOTE", "menu:note"), _param("beats", "BEATS", "number")], "play note (note) for (beats) beats", "music"),
+    "set_instrument": _spec("music_setInstrument", "stack", [_param("instrument", "INSTRUMENT", "menu:instrument")], "set instrument to [instrument]", "music"),
+    "set_tempo": _spec("music_setTempo", "stack", [_param("tempo", "TEMPO", "number")], "set tempo to (tempo)", "music"),
+    "change_tempo": _spec("music_changeTempo", "stack", [_param("amount", "TEMPO", "number")], "change tempo by (amount)", "music"),
+    "tempo": _spec("music_getTempo", "reporter", [], "(tempo)", "music"),
+    "play_midi_drum": _spec("music_midiPlayDrumForBeats", "stack", [_param("drum", "DRUM", "number"), _param("beats", "BEATS", "number")], "play drum (drum) for (beats) beats, with a MIDI drum number", "music"),
+    "set_midi_instrument": _spec("music_midiSetInstrument", "stack", [_param("instrument", "INSTRUMENT", "number")], "set instrument to (instrument), with a MIDI instrument number", "music"),
     # Control
     "wait": _spec("control_wait", "stack", [_param("seconds", "DURATION", "positive")], "wait (seconds) seconds"),
     "repeat": _spec("control_repeat", "c", [_param("times", "TIMES", "whole")], "repeat (times)"),
     "forever": _spec("control_forever", "c", [], "forever"),
     "if_": _spec("control_if", "c", [_param("condition", "CONDITION", "boolean")], "if <condition> then"),
     "repeat_until": _spec("control_repeat_until", "c", [_param("condition", "CONDITION", "boolean")], "repeat until <condition>"),
+    "while_": _spec("control_while", "c", [_param("condition", "CONDITION", "boolean")], "while <condition>"),
+    "for_each": _spec("control_for_each", "c", [_param("variable", "VARIABLE", "variable"), _param("times", "VALUE", "whole")], "for each [variable] in (times)"),
+    "all_at_once": _spec("control_all_at_once", "c", [], "all at once"),
     "wait_until": _spec("control_wait_until", "stack", [_param("condition", "CONDITION", "boolean")], "wait until <condition>"),
     "stop": _spec("control_stop", "stack", [_param("what", "STOP_OPTION", "field:stop")], "stop [what]"),
     "create_clone": _spec("control_create_clone_of", "stack", [_param("target", "CLONE_OPTION", "menu:clone", "myself")], "create clone of [target]"),
     "delete_clone": _spec("control_delete_this_clone", "stack", [], "delete this clone"),
+    "counter": _spec("control_get_counter", "reporter", [], "(counter)"),
+    "increment_counter": _spec("control_incr_counter", "stack", [], "increment counter"),
+    "clear_counter": _spec("control_clear_counter", "stack", [], "clear counter"),
     # Sensing
     "touching": _spec("sensing_touchingobject", "boolean", [_param("target", "TOUCHINGOBJECTMENU", "menu:touching")], "<touching [target]?>"),
     "touching_color": _spec("sensing_touchingcolor", "boolean", [_param("color", "COLOR", "color")], "<touching color [color]?>"),
@@ -164,12 +180,20 @@ BLOCKS = {
     "mouse_y": _spec("sensing_mousey", "reporter", [], "(mouse y)"),
     "set_drag_mode": _spec("sensing_setdragmode", "stack", [_param("mode", "DRAG_MODE", "field:drag")], "set drag mode [mode]"),
     "loudness": _spec("sensing_loudness", "reporter", [], "(loudness)"),
+    "loud": _spec("sensing_loud", "boolean", [], "<loud?>"),
     "timer": _spec("sensing_timer", "reporter", [], "(timer)"),
     "reset_timer": _spec("sensing_resettimer", "stack", [], "reset timer"),
     "property_of": _spec("sensing_of", "reporter", [_param("property", "PROPERTY", "field:property"), _param("target", "OBJECT", "menu:object")], "([property] of [target])"),
     "current": _spec("sensing_current", "reporter", [_param("unit", "CURRENTMENU", "field:current")], "(current [unit])"),
     "days_since_2000": _spec("sensing_dayssince2000", "reporter", [], "(days since 2000)"),
     "username": _spec("sensing_username", "reporter", [], "(username)"),
+    "stage_name": _spec("coreExample_exampleOpcode", "reporter", [], "the stage's name", "coreExample"),
+    "is_turbowarp": _spec("argument_reporter_boolean", "boolean", [], "<is TurboWarp?>", fixed_fields=(("VALUE", "is TurboWarp?"),)),
+    "is_compiled": _spec("argument_reporter_boolean", "boolean", [], "<is compiled?>", fixed_fields=(("VALUE", "is compiled?"),)),
+    # Video
+    "turn_video": _spec("videoSensing_videoToggle", "stack", [_param("state", "VIDEO_STATE", "menu:video_state")], "turn video [state]", "videoSensing"),
+    "set_video_transparency": _spec("videoSensing_setVideoTransparency", "stack", [_param("percent", "TRANSPARENCY", "number")], "set video transparency to (percent)", "videoSensing"),
+    "video": _spec("videoSensing_videoOn", "reporter", [_param("what", "ATTRIBUTE", "menu:video_attribute"), _param("where", "SUBJECT", "menu:video_subject", "sprite")], "(video [what] on [where])", "videoSensing"),
     # Operators
     "add": _spec("operator_add", "reporter", [_param("a", "NUM1", "number"), _param("b", "NUM2", "number")], "(a) + (b)"),
     "subtract": _spec("operator_subtract", "reporter", [_param("a", "NUM1", "number"), _param("b", "NUM2", "number")], "(a) - (b)"),
@@ -209,10 +233,24 @@ BLOCKS = {
     "pen_up": _spec("pen_penUp", "stack", [], "pen up", "pen"),
     "set_pen_color": _spec("pen_setPenColorToColor", "stack", [_param("color", "COLOR", "color")], "set pen color to [color]", "pen"),
     "change_pen_color": _spec("pen_changePenHueBy", "stack", [_param("amount", "HUE", "number")], "change pen color by (amount)", "pen"),
+    "set_pen_hue": _spec("pen_setPenHueToNumber", "stack", [_param("hue", "HUE", "number")], "set pen color to (hue)", "pen"),
+    "set_pen_shade": _spec("pen_setPenShadeToNumber", "stack", [_param("shade", "SHADE", "number")], "set pen shade to (shade)", "pen"),
+    "change_pen_shade": _spec("pen_changePenShadeBy", "stack", [_param("amount", "SHADE", "number")], "change pen shade by (amount)", "pen"),
     "set_pen_size": _spec("pen_setPenSizeTo", "stack", [_param("size", "SIZE", "number")], "set pen size to (size)", "pen"),
     "change_pen_size": _spec("pen_changePenSizeBy", "stack", [_param("amount", "SIZE", "number")], "change pen size by (amount)", "pen"),
     "set_pen": _spec("pen_setPenColorParamTo", "stack", [_param("param", "COLOR_PARAM", "field:pen"), _param("value", "VALUE", "number")], "set pen [param] to (value)", "pen"),
     "change_pen": _spec("pen_changePenColorParamBy", "stack", [_param("param", "COLOR_PARAM", "field:pen"), _param("value", "VALUE", "number")], "change pen [param] by (value)", "pen"),
+    # LEGO WeDo 2.0
+    "wedo_motor_on_for": _spec("wedo2_motorOnFor", "stack", [_param("motor", "MOTOR_ID", "menu:motor"), _param("seconds", "DURATION", "number")], "turn [motor] on for (seconds) seconds", "wedo2"),
+    "wedo_motor_on": _spec("wedo2_motorOn", "stack", [_param("motor", "MOTOR_ID", "menu:motor", "motor")], "turn [motor] on", "wedo2"),
+    "wedo_motor_off": _spec("wedo2_motorOff", "stack", [_param("motor", "MOTOR_ID", "menu:motor", "motor")], "turn [motor] off", "wedo2"),
+    "wedo_motor_power": _spec("wedo2_startMotorPower", "stack", [_param("motor", "MOTOR_ID", "menu:motor"), _param("power", "POWER", "number")], "set [motor] power to (power)", "wedo2"),
+    "wedo_motor_direction": _spec("wedo2_setMotorDirection", "stack", [_param("motor", "MOTOR_ID", "menu:motor"), _param("direction", "MOTOR_DIRECTION", "menu:motor_direction")], "set [motor] direction to [direction]", "wedo2"),
+    "wedo_light": _spec("wedo2_setLightHue", "stack", [_param("color", "HUE", "number")], "set light color to (color)", "wedo2"),
+    "wedo_note": _spec("wedo2_playNoteFor", "stack", [_param("note", "NOTE", "number"), _param("seconds", "DURATION", "number")], "play note (note) for (seconds) seconds", "wedo2"),
+    "wedo_distance": _spec("wedo2_getDistance", "reporter", [], "(distance)", "wedo2"),
+    "wedo_tilted": _spec("wedo2_isTilted", "boolean", [_param("direction", "TILT_DIRECTION_ANY", "menu:tilted", "any")], "<tilted [direction]?>", "wedo2"),
+    "wedo_tilt_angle": _spec("wedo2_getTiltAngle", "reporter", [_param("direction", "TILT_DIRECTION", "menu:tilt_angle")], "(tilt angle [direction])", "wedo2"),
 }
 
 
@@ -228,6 +266,44 @@ MENUS = {
     "sound": ("sound_sounds_menu", "SOUND_MENU"),
     "clone": ("control_create_clone_of_menu", "CLONE_OPTION"),
     "object": ("sensing_of_object_menu", "OBJECT"),
+    "touching_hat": ("event_touchingobjectmenu", "TOUCHINGOBJECTMENU"),
+    "drum": ("music_menu_DRUM", "DRUM"),
+    "instrument": ("music_menu_INSTRUMENT", "INSTRUMENT"),
+    "note": ("note", "NOTE"),
+    "video_state": ("videoSensing_menu_VIDEO_STATE", "VIDEO_STATE"),
+    "video_attribute": ("videoSensing_menu_ATTRIBUTE", "ATTRIBUTE"),
+    "video_subject": ("videoSensing_menu_SUBJECT", "SUBJECT"),
+    "motor": ("wedo2_menu_MOTOR_ID", "MOTOR_ID"),
+    "motor_direction": ("wedo2_menu_MOTOR_DIRECTION", "MOTOR_DIRECTION"),
+    "tilt_angle": ("wedo2_menu_TILT_DIRECTION", "TILT_DIRECTION"),
+    "tilted": ("wedo2_menu_TILT_DIRECTION_ANY", "TILT_DIRECTION_ANY"),
+    "compare": ("wedo2_menu_OP", "OP"),
+}
+
+
+def _numbered(*names):
+    return {name: str(number) for number, name in enumerate(names, start=1)}
+
+
+# Menus with a fixed set of choices: the name a script writes, then what Scratch keeps in the block.
+CHOICES = {
+    "drum": _numbered(
+        "snare drum", "bass drum", "side stick", "crash cymbal", "open hi-hat", "closed hi-hat", "tambourine", "hand clap",
+        "claves", "wood block", "cowbell", "triangle", "bongo", "conga", "cabasa", "guiro", "vibraslap", "cuica",
+    ),
+    "instrument": _numbered(
+        "piano", "electric piano", "organ", "guitar", "electric guitar", "bass", "pizzicato", "cello", "trombone", "clarinet",
+        "saxophone", "flute", "wooden flute", "bassoon", "choir", "vibraphone", "music box", "steel drum", "marimba",
+        "synth lead", "synth pad",
+    ),
+    "video_state": {"on": "on", "off": "off", "on flipped": "on-flipped"},
+    "video_attribute": {"motion": "motion", "direction": "direction"},
+    "video_subject": {"sprite": "this sprite", "stage": "Stage"},
+    "motor": {"motor": "motor", "motor a": "motor A", "motor b": "motor B", "all motors": "all motors"},
+    "motor_direction": {"this way": "this way", "that way": "that way", "reverse": "reverse"},
+    "tilt_angle": {"up": "up", "down": "down", "left": "left", "right": "right"},
+    "tilted": {"any": "any", "up": "up", "down": "down", "left": "left", "right": "right"},
+    "compare": {"<": "<", ">": ">"},
 }
 
 
@@ -300,6 +376,19 @@ _export("when_loudness", "when loudness > (value)", Signature([
 _export("when_timer", "when timer > (value)", Signature([
     Parameter("value", Parameter.POSITIONAL_OR_KEYWORD),
 ]))
+_export("when_touching", 'when this sprite touches [target]. Use as @kitty.when_touching("edge").', Signature([
+    Parameter("target", Parameter.POSITIONAL_OR_KEYWORD),
+]))
+_export("when_video_motion", "when video motion > (value)", Signature([
+    Parameter("value", Parameter.POSITIONAL_OR_KEYWORD),
+]))
+_export("when_wedo_distance", 'when distance [compare] (value). Use as @kitty.when_wedo_distance("<", 50).', Signature([
+    Parameter("compare", Parameter.POSITIONAL_OR_KEYWORD),
+    Parameter("value", Parameter.POSITIONAL_OR_KEYWORD),
+]))
+_export("when_wedo_tilted", "when tilted [direction]", Signature([
+    Parameter("direction", Parameter.POSITIONAL_OR_KEYWORD, default="any"),
+]))
 _export("when_receive", 'when I receive [message]', Signature([
     Parameter("message", Parameter.POSITIONAL_OR_KEYWORD),
 ]))
@@ -369,7 +458,7 @@ _export("sprite_name", "Set this sprite's name.", Signature([
 _export("start_with", "How this sprite or the stage starts when the project opens.", Signature([
     Parameter(key, Parameter.KEYWORD_ONLY, default=None)
     for key in ("x", "y", "direction", "size", "visible", "costume", "rotation_style",
-                "draggable", "volume", "layer", "backdrop", "tempo")
+                "draggable", "volume", "layer", "backdrop", "tempo", "video", "video_transparency")
 ]))
 
 class Sprite:

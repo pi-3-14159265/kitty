@@ -20,4 +20,8 @@ build flags, documented in [Lean builds](lean.md). `--fast` is documented in
 - [Variables and lists](variables-and-lists.md)
 - [Messages](messages.md)
 - [Pen](pen.md)
+- [Music](music.md)
+- [Video](video.md)
+- [LEGO WeDo 2.0](wedo.md)
+- [Hidden and hacked blocks](hidden-blocks.md)
 - [Costumes, sounds, and names](costumes-sounds-and-names.md)

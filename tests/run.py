@@ -39,6 +39,16 @@ TMP = ROOT / "tests" / "_reject"
 
 # Each snippet must fail to compile, and the message must contain the text.
 REJECTS = [
+    ("drum name", "unknown drum 'kazoo'. Use snare drum, bass drum", 'import kitty\nkitty.play_drum("kazoo", 1)\n'),
+    ("note name", "a note is a number", 'import kitty\nkitty.play_note("C", 1)\n'),
+    ("video state", "unknown video state 'sideways'", 'import kitty\nkitty.turn_video("sideways")\n'),
+    ("key code", "5 is not a key code", "import kitty\nkitty.say(kitty.key_pressed(5))\n"),
+    ("for_each number", "expected a variable", "import kitty\nwith kitty.for_each(3, 4):\n    pass\n"),
+    ("for_each inputs", "for_each needs a variable and a number", "import kitty\ni = 0\nwith kitty.for_each(i):\n    break\n"),
+    ("while_ alone", "use with kitty.while_", "import kitty\ni = 0\nkitty.while_(i < 3)\n"),
+    ("counter with", "with expects kitty.repeat", "import kitty\nwith kitty.counter():\n    pass\n"),
+    ("touching hat", "when_touching needs", "import kitty\n\n@kitty.when_touching(3)\ndef go():\n    pass\n"),
+    ("distance hat", "when_wedo_distance needs", "import kitty\n\n@kitty.when_wedo_distance(5)\ndef go():\n    pass\n"),
     (
         "ignored call",
         "ignored function",
@@ -537,6 +547,107 @@ def _names(target):
     return {item for item in found if not item[1].startswith(".")}
 
 
+# What Scratch 3.0 loads and Kitty leaves out: blocks that do nothing, and two menus of old blocks.
+IDLE_BLOCKS = {
+    "sound_beats_menu", "sound_effects_menu",
+    "motion_scroll_right", "motion_scroll_up", "motion_align_scene", "motion_xscroll", "motion_yscroll",
+    "looks_hideallsprites", "looks_setstretchto", "looks_changestretchby", "sensing_userid",
+    "coreExample_exampleWithInlineImage",
+}
+# The blocks that Kitty takes straight from Python, or from a hidden or hacked block, as decomp must write them.
+HIDDEN_LINES = [
+    'kitty.play_drum("snare drum", 0.25)', "kitty.rest(0.25)", "kitty.play_note(60, 0.25)", 'kitty.set_instrument("flute")',
+    "kitty.set_tempo(90)", "kitty.change_tempo(10)", "kitty.say(kitty.tempo())", "kitty.play_midi_drum(38, 0.25)",
+    "kitty.set_midi_instrument(74)", "kitty.increment_counter()", "kitty.clear_counter()", "kitty.say(kitty.counter())",
+    "kitty.say(kitty.stage_name())", 'kitty.turn_video("on flipped")', "kitty.set_video_transparency(20)",
+    'kitty.say(kitty.video("motion", "stage"))', 'kitty.say(kitty.video("direction", "sprite"))', "kitty.set_pen_hue(100)",
+    "kitty.set_pen_shade(20)", "kitty.change_pen_shade(5)", "kitty.change_pen_color(5)", 'kitty.wedo_motor_on_for("motor", 1)',
+    'kitty.wedo_motor_on("motor a")', 'kitty.wedo_motor_off("all motors")', 'kitty.wedo_motor_power("motor b", 50)',
+    'kitty.wedo_motor_direction("motor", "that way")', "kitty.wedo_light(50)", "kitty.wedo_note(60, 0.5)",
+    "kitty.say(kitty.wedo_distance())", 'kitty.say(kitty.wedo_tilt_angle("up"))', "with kitty.while_(kitty.loud()):",
+    "with kitty.while_(kitty.is_turbowarp()):", "with kitty.while_(kitty.is_compiled()):", 'with kitty.while_(kitty.wedo_tilted("any")):',
+    "with kitty.for_each(lap, 3):", "with kitty.all_at_once():", 'kitty.point_towards("random direction")',
+    'kitty.stop("other scripts in stage")', 'kitty.switch_costume("previous costume")', 'kitty.say(kitty.key_pressed("/"))',
+]
+HIDDEN_HATS = [
+    '@kitty.when_touching("edge")', '@kitty.when_touching("mouse-pointer")', '@kitty.when_touching("Cat")', "@kitty.when_video_motion(10)",
+    '@kitty.when_wedo_distance("<", 5)', '@kitty.when_wedo_tilted("up")', '@kitty.when_key("/")',
+]
+
+
+def _engine_blocks():
+    """Every block that the Scratch engine in kitty_player runs, from its own code."""
+    import re
+
+    engine = (ROOT / "kitty_player" / "vendor" / "scratch-vm.js").read_text(encoding="utf-8")
+    found = set(re.findall(r"^\s+((?:motion|looks|sound|event|control|sensing|operator|data)_\w+): this\.", engine, re.M))
+    for name, start in (
+        ("pen", "\nclass Scratch3PenBlocks {"), ("music", "\nclass Scratch3MusicBlocks {"), ("wedo2", "\nclass Scratch3WeDo2Blocks {"),
+        ("videoSensing", "\nclass Scratch3VideoSensingBlocks {"), ("coreExample", "\nclass Scratch3CoreExample {"),
+    ):
+        code = engine[engine.index(start):]
+        found.update(f"{name}_{item}" for item in re.findall(r"opcode: '(\w+)'", code[:code.index("module.exports")]))
+    return found
+
+
+def compile_hidden():
+    """Every block that Scratch runs has a Kitty name, the editor knows it, and decomp writes it back the same."""
+    import decomp
+    import kitty
+
+    failures = []
+    opcodes = _engine_blocks()
+    known = (ROOT / "comp.py").read_text(encoding="utf-8") + (ROOT / "kitty.py").read_text(encoding="utf-8")
+    missing = sorted(item for item in opcodes - IDLE_BLOCKS if f'"{item}"' not in known)
+    if len(opcodes) < 150 or missing:
+        failures.append(f"hidden blocks: of {len(opcodes)} blocks in the engine, Kitty has no {missing}")
+    types = (ROOT / "kitty.pyi").read_text(encoding="utf-8")
+    untyped = [name for name in kitty.BLOCKS if f"\ndef {name}(" not in types or f"\n    def {name}(self" not in types]
+    if untyped:
+        failures.append(f"hidden blocks: kitty.pyi has no {untyped}")
+    if TMP.exists():
+        shutil.rmtree(TMP)
+    TMP.mkdir()
+    try:
+        folder = TMP / "first"
+        folder.mkdir()
+        lines = ["import kitty", "lap = 0", "", "@kitty.green_flag", "def go():"]
+        for line in HIDDEN_LINES:
+            lines.append(f"    {line}")
+            if line.endswith(":"):
+                lines.append("        kitty.move(1)")
+        for number, hat in enumerate(HIDDEN_HATS):
+            lines.extend(["", hat, f"def hat{number}():", f"    kitty.move({number})"])
+        (folder / "Dog.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        start = 'kitty.start_with(video="off", video_transparency=20)'
+        (folder / "stage.py").write_text(f"import kitty\n{start}\n", encoding="utf-8")
+        built = comp(folder, TMP / "first.sb3")
+        warnings = []
+        decomp.decomp(built, TMP / "second", warnings)
+        if warnings:
+            failures.append(f"hidden blocks: decomp warned {warnings}")
+        text = (TMP / "second" / "Dog.py").read_text(encoding="utf-8")
+        failures.extend(f"hidden blocks: decomp did not write {line}" for line in HIDDEN_LINES + HIDDEN_HATS if line not in text)
+        if start not in (TMP / "second" / "stage.py").read_text(encoding="utf-8"):
+            failures.append("hidden blocks: decomp lost how the video starts")
+        projects = [_project_json(built), _project_json(comp(TMP / "second", TMP / "second.sb3"))]
+        extensions = [sorted(project["extensions"]) for project in projects]
+        if extensions != [["coreExample", "music", "pen", "videoSensing", "wedo2"]] * 2:
+            failures.append(f"hidden blocks: the extensions are {extensions}")
+        counts = [
+            sorted((block["opcode"], json.dumps([value[0] for value in block["fields"].values()]))
+                   for target in project["targets"] for block in target["blocks"].values())
+            for project in projects
+        ]
+        if counts[0] != counts[1]:
+            failures.append("hidden blocks: the rebuilt project has other blocks")
+    except (CompileError, OSError, KeyError, ValueError) as exc:
+        failures.append(f"hidden blocks: {type(exc).__name__}: {exc}")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    return failures
+
+
 def compile_decomp():
     """kitty decomp writes a Kitty project that kitty build turns back into the same project."""
     import decomp
@@ -576,7 +687,7 @@ def compile_decomp():
         warnings = []
         folder = TMP / "native"
         decomp.decomp(NATIVE, folder, warnings)
-        expected = ["cloud variable '☁ odd' was 'hi'", "music_playDrumForBeats has no Kitty block"]
+        expected = ["cloud variable '☁ odd' was 'hi'", "text2speech_setVoiceBlock has no Kitty block"]
         if len(warnings) != len(expected) or not all(any(e in w for w in warnings) for e in expected):
             failures.append(f"decomp native: warnings were {warnings}")
         # A cloud variable stays one: the stage declares it, and so does each sprite that uses it.
@@ -590,7 +701,8 @@ def compile_decomp():
                 failures.append(f"decomp native: {file_name} has no {line!r}")
         hero_source = (folder / "Hero.py").read_text(encoding="utf-8")
         for line in ("@kitty.block(warp=False)", 'bag.insert(0, "first")', "elif score == 0:", "log.append(bag[1])",
-                     'kitty.join("007", "1.50")', "kitty.costume(\"Assets/hero.svg\", center=(10, 20))"):
+                     'kitty.join("007", "1.50")', "kitty.costume(\"Assets/hero.svg\", center=(10, 20))",
+                     'kitty.play_drum("snare drum", 0.25)'):
             if line not in hero_source:
                 failures.append(f"decomp native: Hero.py has no {line!r}")
         rebuilt = _project_json(comp(folder, TMP / "native.sb3"))
@@ -1165,12 +1277,14 @@ def run_on_scratch(sb3, timeout=180):
         if browser is not None:
             how = f"headless {browser.stem}"
             # A fresh profile keeps this browser apart from any you have open. The fake
-            # microphone lets the loudness block work without asking.
+            # microphone and camera let loudness and video work without asking. With the
+            # feature turned off here, the fake camera gives black pictures on some computers.
             process = subprocess.Popen(
                 [
                     str(browser), "--headless=new", f"--user-data-dir={profile}", "--no-first-run",
                     "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required",
-                    "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", url,
+                    "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+                    "--disable-features=MediaFoundationD3D11VideoCapture", url,
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1287,6 +1401,48 @@ def compile_fast():
     return failures
 
 
+# Video has a project of its own: opening the suite by hand should not turn your camera on.
+# Here the camera is the browser's moving test picture.
+CAMERA = '''import kitty
+passed = 0
+failed = 0
+failed_tests = kitty.list("failed tests", [], scratch=True)
+moved = 0
+
+
+def expect(name, ok: bool):
+    global passed, failed
+    if ok:
+        passed += 1
+    else:
+        failed += 1
+        failed_tests.append(name)
+
+
+@kitty.when_video_motion(1)
+def on_motion():
+    global moved
+    moved += 1
+
+
+@kitty.green_flag
+def go():
+    most = 0
+    kitty.set_size(300)
+    expect("camera starts off", kitty.video("motion", "stage") < 1)
+    kitty.turn_video("on")
+    kitty.set_video_transparency(0)
+    kitty.reset_timer()
+    while kitty.timer() < 15 and (most < 1 or moved == 0):
+        if kitty.video("motion", "stage") > most:
+            most = kitty.video("motion", "stage")
+        kitty.wait(0)
+    expect("video motion", most > 0)
+    expect("video hat", moved > 0)
+    kitty.turn_video("off")
+'''
+
+
 def run_suites_on_scratch():
     """Build, decompile, build again, and run each suite on Scratch. Each must end with failed 0."""
     import decomp
@@ -1306,7 +1462,14 @@ def run_suites_on_scratch():
         notes = []
         fast = comp(PROJECT, TMP / "fast.sb3", notes, fast=True)
         failures.extend(f"fast suite: {note}" for note in notes)
-        for label, sb3 in (("built suite", SUITE), ("build, decomp, recomp", rebuilt), ("lean", lean), ("fast", fast)):
+        suites = [("built suite", SUITE), ("build, decomp, recomp", rebuilt), ("lean", lean), ("fast", fast)]
+        if _find_browser() is not None:
+            camera = TMP / "camera"
+            camera.mkdir()
+            (camera / "suite.py").write_text(CAMERA, encoding="utf-8")
+            (camera / "stage.py").write_text('import kitty\nkitty.start_with(video="off")\n', encoding="utf-8")
+            suites.append(("camera", comp(camera, TMP / "camera.sb3")))
+        for label, sb3 in suites:
             result, how = run_on_scratch(sb3)
             if result is None:
                 failures.append(f"on Scratch, {label}: {how}")
@@ -1358,6 +1521,7 @@ def main():
     problems.extend(compile_lean())
     problems.extend(compile_fast())
     problems.extend(compile_decomp())
+    problems.extend(compile_hidden())
     problems.extend(compile_player())
     problems.extend(compile_rejects())
     if problems:

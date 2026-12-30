@@ -22,6 +22,7 @@ NOTHING = "None"  # what None is in Scratch
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda)
 _BLOCKS = {"block", "number", "boolean"}
+LOOP_BLOCKS = {"repeat", "forever", "repeat_until", "while_", "for_each"}  # used with `with`
 _SPRITES = {"sprite", "stage"}
 
 
@@ -116,7 +117,7 @@ def _is_loop(stmt):
     if not isinstance(stmt, ast.With):
         return False
     func = getattr(stmt.items[0].context_expr, "func", None)
-    return getattr(func, "attr", getattr(func, "id", None)) in {"repeat", "forever", "repeat_until"}
+    return getattr(func, "attr", getattr(func, "id", None)) in LOOP_BLOCKS
 
 
 def _breaks(stmts):

@@ -36,6 +36,8 @@ operations that Python does not define.
 | next costume | `kitty.next_costume()` |
 | switch backdrop to [name] | `kitty.switch_backdrop("name")` |
 | play sound [name] until done | `kitty.play_until_done("name")` |
+| play drum [snare drum] for 0.25 beats | `kitty.play_drum("snare drum", 0.25)` |
+| play note 60 for 0.25 beats | `kitty.play_note(60, 0.25)` |
 
 ## Control
 
@@ -46,6 +48,7 @@ operations that Python does not define.
 | forever | `while True:` |
 | wait 1 second | `kitty.wait(1)` |
 | stop [this script] | `kitty.stop("this script")` or `return` |
+| hidden and hacked blocks | [their own page](hidden-blocks.md) |
 
 ## Variables and lists
 

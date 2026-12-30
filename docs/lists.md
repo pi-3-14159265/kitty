@@ -19,7 +19,7 @@ def start():
 
 Scratch uses item `1` for the first value. Kitty code uses item `[0]`.
 
-Lists start at 0, the same way Python lists do. `items[0]` is the first item. `items[-1]` is the last item. `"last"`, `"all"`, and `"random"` are extra indexes on a one-dimensional list. `"all"` belongs on delete.
+Lists start at 0, the same way Python lists do. `items[0]` is the first item. `items[-1]` is the last item. `"last"`, `"all"`, and `"random"` are extra indexes on a one-dimensional list, and `"any"` is the same as `"random"`. `"all"` belongs on delete.
 
 ```python
 items = ["worm", "fish"]

@@ -113,7 +113,7 @@ How this sprite, or the stage, starts when the project opens. This is not a bloc
 
 **layer:** `1` is the back layer, then `2`, and so on. Sprites without a layer go in front of these, in file order.
 
-On the stage, use **backdrop** (the name of the backdrop to start with), **volume**, and **tempo**.
+On the stage, use **backdrop** (the name of the backdrop to start with), **volume**, and **tempo**. A project with [video blocks](video.md) also takes **video**, `on`, `off`, or `on flipped`, and **video_transparency**.
 
 ```python
 kitty.start_with(x=-100, y=20, size=50, costume="walk2", visible=False, layer=2)
