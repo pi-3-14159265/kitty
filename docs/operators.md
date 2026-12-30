@@ -1,6 +1,6 @@
 ## Operators
 
-Python writes these as `+`, `-`, `*`, `/`, `//`, `%`, comparisons, `and`, `or`, and `not`. The functions are the same blocks. Number addition is `a + b`, not `kitty.add`.
+Python writes these as `+`, `-`, `*`, `/`, `//`, `%`, comparisons, `and`, `or`, and `not`. The functions are the same blocks. The bitwise operators `&`, `|`, `^`, `~`, `<<`, and `>>` have no Scratch block. Kitty builds them: see [Bitwise math](values-and-math.md#bitwise-math). Number addition is `a + b`, not `kitty.add`.
 
 ### kitty.subtract
 

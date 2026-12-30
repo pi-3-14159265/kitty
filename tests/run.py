@@ -24,6 +24,7 @@ import tempfile
 import webbrowser
 import zipfile
 import zlib
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +220,12 @@ REJECTS = [
     ("float nan", "no nan", "n = float('nan')\n"),
     ("chr text", "chr('a') does not work in Python", "n = chr('a')\n"),
     ("chr range", "not in range", "n = chr(1114112)\n"),
+    ("bits of a list", "not on a list, a set, or a dictionary", "items = [1, 2]\nn = 0\nn += items & 3\n"),
+    ("bits of a set", "not on a list, a set, or a dictionary", "seen = {1, 2}\nn = 3\nn |= seen\n"),
+    ("bits of text", "Text works with + only", "n = 5\nn = str(n) & 3\n"),
+    ("bits of a fraction", "works on whole numbers", "n = 5\nn = n | 1.5\n"),
+    ("shift below zero", "a number of places from 0 to 1023", "n = 5\nn = n << -1\n"),
+    ("shift too far", "a number of places from 0 to 1023", "n = 5\nn = n >> 5000\n"),
 ]
 
 
@@ -1401,6 +1408,80 @@ def compile_fast():
     return failures
 
 
+def _opcodes(project):
+    return Counter(block["opcode"] for target in project["targets"] for block in target["blocks"].values() if isinstance(block, dict))
+
+
+# Python, and what each build may use for it: (the tables, whether it may call Kitty's helper block).
+BIT_COSTS = [
+    ("n = x & 15", (set(), False), (set(), False)),
+    ("n = x & 0x80", (set(), False), (set(), False)),
+    ("n = x | 0x80", (set(), False), (set(), False)),
+    ("n = x ^ 0xFF", (set(), False), (set(), False)),
+    ("n = ~x", (set(), False), (set(), False)),
+    ("n = x >> 4", (set(), False), (set(), False)),
+    ("n = (x << 1 | x >> 7) & 0xFF", ({".and"}, True), (set(), False)),
+    ("if x & 0x80:\n        n = 1", (set(), False), (set(), False)),
+    ("n = 1 << x", ({".powers"}, False), ({".powers"}, False)),
+    ("n = x & y", ({".and"}, True), ({".and"}, False)),
+    ("n = x | y", ({".and"}, True), ({".or"}, False)),
+    ("n = x ^ y", ({".and"}, True), ({".xor"}, False)),
+    ("n = x << 8 | y", ({".and"}, True), (set(), False)),
+    ("n = x & big", ({".and"}, True), ({".and"}, False)),
+    ("n = big & (big - x)", ({".and"}, True), ({".and"}, True)),
+]
+
+
+def compile_bits():
+    """Bitwise operators cost what they should, and kitty decomp writes them as operators again."""
+    import decomp
+
+    failures = []
+    if TMP.exists():
+        shutil.rmtree(TMP)
+    TMP.mkdir()
+    try:
+        script = TMP / "cat.py"
+        for line, *wants in BIT_COSTS:
+            # x and y are bytes, which --fast can tell. big can be anything.
+            script.write_text(
+                "import kitty\nx = 1\ny = 2\nn = 0\nbig = 0\n@kitty.green_flag\ndef go():\n    global x, y, n, big\n"
+                "    x = (x * 5 + 1) & 0xFF\n    y = (y * 3 + 1) & 0xFF\n    big = kitty.answer()\n"
+                f"    {line}\n    kitty.say(n)\n",
+                encoding="utf-8",
+            )
+            for label, want in zip(("normal", "fast"), wants):
+                notes = []
+                project = _project_json(comp(script, TMP / f"{label}.sb3", notes, fast=label == "fast"))
+                stage = next(target for target in project["targets"] if target["isStage"])
+                got = {item[0] for item in stage["lists"].values()} & {".and", ".or", ".xor", ".powers"}, "procedures_call" in _opcodes(project)
+                if got != want or notes:
+                    failures.append(f"bits: {line!r} in a {label} build uses {got}, expected {want} {notes}")
+
+        script.write_text(
+            "import kitty\nx = 1\ny = 2\nn = 0\n@kitty.green_flag\ndef go():\n    global x, y, n\n"
+            "    x = (x * 5 + 1) & 0xFF\n    y = (y * 3 + 1) & 0xFF\n    n = x & y\n    n += x | y\n    n += x ^ y\n    n += 1 << x\n",
+            encoding="utf-8",
+        )
+        folder = TMP / "back"
+        decomp.decomp(comp(script, TMP / "bits.sb3", fast=True), folder)
+        source = (folder / "cat.py").read_text(encoding="utf-8")
+        for line in ("x & y", "x | y", "x ^ y", "1 << x"):
+            if line not in source:
+                failures.append(f"bits: decomp has no {line!r}")
+        size = sum(file.stat().st_size for file in folder.glob("*.*"))
+        if size > 20000:
+            failures.append(f"bits: decomp wrote Kitty's tables out ({size} bytes)")
+        before, after = _opcodes(_project_json(TMP / "bits.sb3")), _opcodes(_project_json(comp(folder, TMP / "again.sb3", fast=True)))
+        if before["data_itemoflist"] != after["data_itemoflist"]:
+            failures.append(f"bits: {before['data_itemoflist']} table lookups became {after['data_itemoflist']} after decomp")
+    except (CompileError, OSError, KeyError, ValueError) as exc:
+        failures.append(f"bits: {type(exc).__name__}: {exc}")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    return failures
+
+
 # Video has a project of its own: opening the suite by hand should not turn your camera on.
 # Here the camera is the browser's moving test picture.
 CAMERA = '''import kitty
@@ -1520,6 +1601,7 @@ def main():
     problems.extend(compile_conversions())
     problems.extend(compile_lean())
     problems.extend(compile_fast())
+    problems.extend(compile_bits())
     problems.extend(compile_decomp())
     problems.extend(compile_hidden())
     problems.extend(compile_player())

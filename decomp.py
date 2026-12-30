@@ -26,7 +26,7 @@ import re
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from comp import CompileError, _bitmap_info, _cloud_value_ok, _normalize_field, _svg_center
+from comp import CompileError, bit_items, _bitmap_info, _cloud_value_ok, _normalize_field, _svg_center
 from kitty import BLOCKS, CHOICES
 
 
@@ -157,6 +157,9 @@ def _target_header(target):
         for entry in lists:
             lname = entry[0]
             value = entry[1] if len(entry) > 1 else []
+            if lname in {".and", ".or", ".xor", ".powers"} and len(value) in (65536, 1024):
+                lines.append(f"//   {lname} = {len(value)} numbers that Kitty uses for bitwise math")
+                continue
             lines.append(f"//   {lname} = {_literal(value)}")
     broadcasts = list((target.get("broadcasts") or {}).values())
     if broadcasts:
@@ -848,7 +851,7 @@ class _Unsupported(Exception):
 
 # Expression precedence, lowest first. A child with lower precedence than its
 # parent gets parentheses.
-_OR, _AND, _NOT, _CMP, _ADD, _MUL, _UNARY, _ATOM = range(1, 9)
+_OR, _AND, _NOT, _CMP, _BIT, _ADD, _MUL, _UNARY, _ATOM = range(1, 10)
 
 # Names the decompiled code uses itself, or Python keywords.
 _RESERVED = set(keyword.kwlist) | {
@@ -1085,6 +1088,7 @@ class _ProjectWriter:
             for lid, entry in (self.stage.get("lists") or {}).items():
                 self.stage_lists[lid] = _new_item(names, entry, lid in self.shown, True)
         self.global_names = names.taken
+        self.bit_tables = _bit_tables(self.stage, self.targets)
 
     def build(self):
         used = {"stage"}
@@ -1144,8 +1148,29 @@ def _new_item(names, entry, show, is_list):
     return _Item(py, scratch, value, show, cloud)
 
 
+def _bit_tables(stage, targets):
+    """The lists that Kitty made for & | ^ and <<: the id of each, and its operator."""
+    found = {}
+    for ident, entry in ((stage or {}).get("lists") or {}).items():
+        items = entry[1] if isinstance(entry, list) and len(entry) > 1 else None
+        if isinstance(items, list) and len(items) in (65536, 1024):
+            found.update({ident: sign for sign in "&|^" if len(items) == 65536 and items[-1] == {"&": 255, "|": 255, "^": 0}[sign]
+                          and items == bit_items(sign)})
+            if len(items) == 1024 and items == bit_items("<<"):
+                found[ident] = "<<"
+    if found:
+        # A list that some block changes is not a table.
+        for target in targets:
+            for block in (target.get("blocks") or {}).values():
+                if isinstance(block, dict) and block.get("opcode") in _LIST_STATEMENTS:
+                    field = (block.get("fields") or {}).get("LIST") or []
+                    found.pop(field[1] if len(field) > 1 else None, None)
+    return found
+
+
 class _TargetWriter:
     def __init__(self, project, target, file_stem, layer):
+        self.tables_read = set()
         self.project = project
         self.target = target
         self.blocks = target.get("blocks") or {}
@@ -1347,7 +1372,9 @@ class _TargetWriter:
                 lines.append(f"{item.py} = kitty.variable({_py_str(item.display)}, {_value_literal(item.value)}{extra})")
         for item in self.used_stage_lists.values():
             lines.append(f"{item.py} = kitty.list({_py_str(item.display)}, {self._items(item)}, scratch=True, shared=True)")
-        for item in self.lists.values():
+        for ident, item in self.lists.items():
+            if self.is_stage and ident in self.project.bit_tables and ident not in self.tables_read:
+                continue  # Kitty makes this list again for the & that reads it
             extra = ", show=True" if item.show else ""
             lines.append(f"{item.py} = kitty.list({_py_str(item.display)}, {self._items(item)}, scratch=True{extra})")
         return lines
@@ -1741,6 +1768,8 @@ class _TargetWriter:
 
     def _ref(self, name, ident, is_list, assign=False):
         """The Python name of a variable or list. Scratch finds it by id first, then by name."""
+        if is_list and ident in self.project.bit_tables:
+            self.tables_read.add(ident)
         own = self.lists if is_list else self.vars
         stage = self.project.stage_lists if is_list else self.project.stage_vars
         used = self.used_stage_lists if is_list else self.used_stage_vars
@@ -1960,7 +1989,46 @@ class _TargetWriter:
             return f"{items}[{index - 1}] = {item}"
         return f"{items}[{index}] = {item}"
 
+    def _bit_item(self, block):
+        """item (a * 256 + b + 1) of .and is a & b, and item (n + 1) of .powers is 1 << n. None for any other index."""
+        field = (block.get("fields") or {}).get("LIST") or ["", None]
+        sign = self.project.bit_tables.get(field[1] if len(field) > 1 else None)
+        if sign is None:
+            return None
+        if sign == "<<":
+            kind, index = self._index(block)
+            return (f"1 << {index if index.isidentifier() else f'({index})'}", _BIT) if kind == "expr" else None
+        found, data = self._input(block, "INDEX")
+        total, one = self._with_literal("operator_add", found, data)
+        if one is None or one % 256 != 1:
+            return None
+        if one > 1 and total[0] in {"var", "block"}:
+            return f"{_wrap(self._value(*total), _ADD)} {sign} {int(one) // 256}", _BIT
+        pair = self.blocks.get(total[1]) if total[0] == "block" else None
+        if not isinstance(pair, dict) or pair.get("opcode") != "operator_add":
+            return None
+        row, scale = self._with_literal("operator_multiply", *self._input(pair, "NUM1"))
+        if scale != 256:
+            return None
+        if "lit" in (row[0], total[0]):
+            return None
+        return f"{_wrap(self._value(*row), _ADD)} {sign} {_wrap(self._number(pair, 'NUM2'), _ADD)}", _BIT
+
+    def _with_literal(self, opcode, found, data):
+        """What a block adds to or multiplies by a number that is written in it: (the other input, the number)."""
+        block = self.blocks.get(data) if found == "block" else None
+        if isinstance(block, dict) and block.get("opcode") == opcode:
+            side, side_data = self._input(block, "NUM2")
+            text = side_data[1] if side == "lit" and len(side_data) > 1 else _first_field(side_data) if side == "shadow" else None
+            number = _js_number(text) if text is not None else None
+            if number is not None:
+                return self._input(block, "NUM1"), number
+        return (found, data), None
+
     def _list_item(self, block):
+        bits = self._bit_item(block)
+        if bits is not None:
+            return bits
         items = self._ref_field(block, "LIST", True)
         kind, index = self._index(block)
         if kind == "menu":

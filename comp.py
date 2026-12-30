@@ -358,6 +358,7 @@ class Project:
         self.allow_pause = pause
         self.shared_vars = {}
         self.shared_lists = {}
+        self.bit_tables = {}
         self.broadcasts = {}
         self.extensions = set()
         self.monitors = []
@@ -429,6 +430,11 @@ _NUMBER_BLOCKS = _WHOLE_BLOCKS | {
 # backspace, from a project when it opens it, and every letter after it would move down by one.
 _CHR_FIRST = 9
 _CHR_TABLE = "".join(chr(code) for code in range(_CHR_FIRST, 256))
+# << and >> read 2 ** n from a list. Scratch has no number as large as 2 ** 1024.
+_LAST_POWER = 1023
+_BIT_JOINS = (ast.BitAnd, ast.BitOr, ast.BitXor)
+# What parts of x & 0xA5 take, in nanoseconds, timed in Scratch's own engine.
+_BIT_PRICES = {"divide": 135, "remainder": 90, "times": 60, "add": 65, "read": 80, "item": 120, "copy": 240}
 
 
 def _convert_constant(name, values):
@@ -1356,6 +1362,8 @@ class Target:
         self.needs_done = False
         self.done_name = None
         self.chr_table = None
+        self.bits_proc = None
+        self._statement = None
         self._temps = 0
         self._flow = 0
         self._iter = 0
@@ -3210,6 +3218,8 @@ class Target:
     def _value_kind(self, node):
         if isinstance(node, (ast.Compare, ast.BoolOp)):
             return "boolean"
+        if isinstance(node, ast.BinOp) and isinstance(node.op, _BIT_JOINS):
+            return "boolean" if self._value_kind(node.left) == self._value_kind(node.right) == "boolean" else "number"
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return "boolean"
         if isinstance(node, ast.Constant) and isinstance(node.value, bool):
@@ -4130,8 +4140,9 @@ class Target:
     def _compile_stmt(self, stmt):
         self.hoist_stack.append([])
         self.ephemeral_stack.append([])
-        timing = self._timing, self._early
+        timing = self._timing, self._early, self._statement
         self._timing, self._early = self._statement_timing(stmt)
+        self._statement = stmt
         try:
             heads = self._compile_stmt_inner(stmt)
             extra = self._release_owners(self.ephemeral_stack[-1], stmt)
@@ -4143,7 +4154,7 @@ class Target:
         finally:
             hoisted = self.hoist_stack.pop()
             self.ephemeral_stack.pop()
-            self._timing, self._early = timing
+            self._timing, self._early, self._statement = timing
         return hoisted + heads + extra
 
     def _statement_timing(self, stmt):
@@ -5202,7 +5213,7 @@ class Target:
             value = self._negate_number(value, stmt)
             result = self._combine_numbers(ast.Add(), Value("var", symbol), value, stmt)
         else:
-            result = self._combine_numbers(stmt.op, Value("var", symbol), value, stmt)
+            result = self._combine(stmt.op, Value("var", symbol), value, stmt)
         return self._store_value(symbol, result, stmt)
 
     def _compile_expr(self, node):
@@ -5234,6 +5245,9 @@ class Target:
             return self._compile_expr(node.operand)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return self._not_value(self._compile_expr(node.operand), node)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+            minus_one = self._mark(ast.Constant(value=-1), node)
+            return self._compile_value(self._mark(ast.BinOp(left=node.operand, op=ast.BitXor(), right=minus_one), node))
         if isinstance(node, ast.Name):
             symbol = self._lookup(node.id)
             if isinstance(symbol, Lit):
@@ -5599,6 +5613,8 @@ class Target:
             name = getattr(value, "converted", None)
             if name:
                 self._error(node, f"{name}(...) is text. Text works with + only. Use int(...) or float(...) to do math with it")
+        if type(op) in kitty_syntax.BIT_SIGNS:
+            return self._combine_bits(op, left, right, node)
         return self._combine_numbers(op, left, right, node)
 
     def _combine_numbers(self, op, left, right, node):
@@ -5626,6 +5642,294 @@ class Target:
             divided = self._binary("operator_divide", "number", "NUM1", left, "NUM2", right, False, node)
             return self._compile_math("floor", divided, node)
         self._error(node, "this operator has no Scratch block")
+
+    # -- & | ^ ~ << >>, which Scratch has no blocks for
+
+    def _possible_bits(self, node):
+        """The bits that a value can have. A negative answer: it can be any number, or below 0."""
+        if self.plan is not None:
+            return self.plan.possible_bits(node, self._plan_fn)
+        return kitty_fast.possible_bits(node)
+
+    def _combine_bits(self, op, left, right, node):
+        """A bitwise operator, as arithmetic when one side is written out and with a table when neither is."""
+        sign = kitty_syntax.BIT_SIGNS[type(op)]
+        for value in (left, right):
+            if value.kind in {"list", "dict", "star", "kw"}:
+                self._error(node, f"{sign} works on whole numbers, not on a list, a set, or a dictionary")
+            if _is_text(value) or value.kind == "lit" and not isinstance(value.data, int):
+                self._error(node, f"{sign} works on whole numbers")
+        shifts = isinstance(op, (ast.LShift, ast.RShift))
+        if shifts and right.kind == "lit" and not 0 <= right.data <= _LAST_POWER:
+            self._error(node, f"{sign} takes a number of places from 0 to {_LAST_POWER}")
+        if left.kind == "lit" and right.kind == "lit":
+            answer = kitty_fast.BIT_MATH[type(op)](left.data, right.data)
+            return Value("lit", answer, isinstance(answer, bool))
+        if not shifts and _is_condition_value(left) and _is_condition_value(right):
+            if isinstance(op, ast.BitXor):
+                return self._not_value(self._binary("operator_equals", "text", "OPERAND1", left, "OPERAND2", right, True, node), node)
+            return self._boolean_pair("operator_and" if isinstance(op, ast.BitAnd) else "operator_or", left, right, node)
+        sides = (node.left, node.right) if isinstance(node, ast.BinOp) else (node.target, node.value) if isinstance(node, ast.AugAssign) else ()
+        known = [1 if _is_condition_value(value) else self._possible_bits(side) for value, side in zip((left, right), sides)] or [-1, -1]
+        left, right = (Value("lit", int(value.data)) if value.kind == "lit" else value for value in (left, right))
+        if shifts:
+            return self._shifted(op, left, right, known[0], node)
+        if left.kind == "lit":
+            left, right, known = right, left, known[::-1]
+        if right.kind == "lit":
+            return self._with_mask(op, left, right.data, known[0], node)
+        overlap = known[0] & known[1]
+        if isinstance(op, ast.BitAnd):
+            return self._both_bits(left, right, known, node)
+        if overlap == 0:
+            return self._combine_numbers(ast.Add(), left, right, node)  # no bit is in both, so nothing carries
+        if self.project.fast and all(0 <= bits < 256 for bits in known):
+            return self._table_item("|" if isinstance(op, ast.BitOr) else "^", left, right, node)
+        # a | b is a + b with the shared bits counted once, and a ^ b is a + b without them.
+        left, right = self._kept_bits(left, sign, node), self._kept_bits(right, sign, node)
+        shared = self._both_bits(left, right, known, node, 1 if isinstance(op, ast.BitOr) else 2)
+        return self._combine_numbers(ast.Sub(), self._combine_numbers(ast.Add(), left, right, node), shared, node)
+
+    def _kept_bits(self, value, sign, node):
+        """This value, ready to be read more than once."""
+        if value.kind != "block":
+            return value
+        if not self.hoist_stack:
+            self._error(node, f"use {sign} inside a script")
+        return self._copied(value, node)
+
+    def _gone(self, value, answer):
+        """answer, for a value that turned out not to matter."""
+        if value.kind == "block" and self._unused(value):
+            self._discard(value.data)
+        return Value("lit", answer)
+
+    def _times(self, value, scale, node):
+        if value.kind == "lit" or scale != 1:
+            return self._combine_numbers(ast.Mult(), value, Value("lit", scale), node)
+        return value
+
+    def _shifted(self, op, value, places, known, node):
+        if places.kind == "lit":
+            if places.data == 0:
+                return value
+            if isinstance(op, ast.LShift):
+                return self._times(value, 2 ** places.data, node)
+            if known >= 0 and known >> places.data == 0:
+                return self._gone(value, 0)
+            return self._combine_numbers(ast.FloorDiv(), value, Value("lit", 2 ** places.data), node)
+        power = self._raw_item(self._bit_table("<<"), self._plus_one(places, node), node)
+        if isinstance(op, ast.LShift):
+            if value.kind == "lit" and value.data == 1:
+                return power
+            return self._combine_numbers(ast.Mult(), value, power, node)
+        return self._combine_numbers(ast.FloorDiv(), value, power, node)
+
+    def _with_mask(self, op, value, mask, known, node):
+        """value & 15, value | 128, or value ^ 255."""
+        if isinstance(op, ast.BitAnd):
+            return self._masked(value, mask, known, node)
+        either = isinstance(op, ast.BitOr)
+        lit, sign = Value("lit", mask), "|" if either else "^"
+        if mask == 0:
+            return self._to_number(value, node) if value.boolean else value
+        if known & mask == 0:
+            return self._combine_numbers(ast.Add(), value, lit, node)
+        if either:
+            if known & ~mask == 0:
+                return self._gone(value, mask)
+            cleared = _mask_work(~mask, known)
+            if cleared[0] <= 2 * _BIT_PRICES["read"] + _mask_work(mask, known)[0] or value.kind == "block":
+                return self._combine_numbers(ast.Add(), self._masked(value, ~mask, known, node), lit, node)
+        elif known & ~mask == 0 or mask == -1:
+            return self._combine_numbers(ast.Sub(), lit, value, node)  # every bit it can have is turned over
+        elif mask < 0:
+            return self._combine_numbers(ast.Sub(), Value("lit", -1), self._with_mask(op, value, ~mask, known, node), node)
+        value = self._kept_bits(value, sign, node)
+        shared = self._masked(value, mask, known, node, 1 if either else 2)
+        return self._combine_numbers(ast.Sub(), self._combine_numbers(ast.Add(), value, lit, node), shared, node)
+
+    def _masked(self, value, mask, known, node, scale=1):
+        """(value & mask) * scale, for a mask that is written out. known: the bits that value can have."""
+        if known & mask == 0:
+            return self._gone(value, 0)
+        _price, way, mask = _mask_work(mask, known, scale, value.kind != "block", self.project.fast)
+        if way == "all":
+            return self._times(value, scale, node)
+        if (len(_bit_runs(mask)) if way == "runs" else sum(mask >> place & 255 > 0 for place in range(0, mask.bit_length(), 8)) if way == "table" else 2) > 1:
+            value = self._kept_bits(value, "&", node)
+        pieces = []  # (sign, value)
+        if way == "runs":
+            for low, high in _bit_runs(mask):
+                piece = self._combine_numbers(ast.FloorDiv(), value, Value("lit", 2 ** low), node) if low else value
+                if high is not None:
+                    piece = self._combine_numbers(ast.Mod(), piece, Value("lit", 2 ** (high - low)), node)
+                pieces.append((1, self._times(piece, 2 ** low * scale, node)))
+            scale = 1
+        elif way == "remainders":
+            # value % 32 - value % 16 is what bit 4 is worth.
+            for low, high in reversed(_bit_runs(mask)):
+                pieces.append((1, value if high is None else self._combine_numbers(ast.Mod(), value, Value("lit", 2 ** high), node)))
+                if low:
+                    pieces.append((-1, self._combine_numbers(ast.Mod(), value, Value("lit", 2 ** low), node)))
+        elif way == "without":
+            pieces = [(1, value), (-1, self._masked(value, ~mask, -1, node))]
+        else:
+            for place in range(0, mask.bit_length(), 8):
+                part = mask >> place & 255
+                if part:
+                    item = self._table_item("&", Value("lit", part), self._byte_of(value, place, known, node), node)
+                    pieces.append((1, self._times(item, 2 ** place * scale, node)))
+            scale = 1
+        total = pieces[0][1]
+        for sign, piece in pieces[1:]:
+            total = self._combine_numbers(ast.Add() if sign > 0 else ast.Sub(), total, piece, node)
+        return self._times(total, scale, node)
+
+    def _byte_of(self, value, place, known, node):
+        """Eight bits of value, from the one at place."""
+        if place:
+            value = self._combine_numbers(ast.FloorDiv(), value, Value("lit", 2 ** place), node)
+        if 0 <= known >> place < 256:
+            return value
+        return self._combine_numbers(ast.Mod(), value, Value("lit", 256), node)
+
+    def _table_item(self, sign, left, right, node):
+        """What the table says for two numbers from 0 to 255."""
+        if left.kind == "lit":
+            index = self._combine_numbers(ast.Add(), right, Value("lit", left.data * 256 + 1), node)
+            return self._raw_item(self._bit_table(sign), index, node)
+        row = self._combine_numbers(ast.Mult(), left, Value("lit", 256), node)
+        return self._raw_item(self._bit_table(sign), self._plus_one(self._sum(row, right, node), node), node)
+
+    def _both_bits(self, left, right, known, node, scale=1):
+        """(left & right) * scale, for two values that are not written out."""
+        shared = known[0] & known[1]
+        if shared == 0:
+            self._gone(left, 0)
+            return self._gone(right, 0)
+        if not 0 < shared < 65536:
+            if not self.hoist_stack:
+                self._error(node, "use & inside a script")
+            proc, answer = self._bits_proc(node)
+            self._hoist([self._call_block(proc, [left, right], node)])
+            result = Value("var", answer)
+            return self._times(result if self._only_bits(node) else self._copied(result, node), scale, node)
+        places = [place for place in (0, 8) if shared >> place & 255]
+        if len(places) > 1:
+            left, right = self._kept_bits(left, "&", node), self._kept_bits(right, "&", node)
+        total = None
+        for place in places:
+            item = self._table_item("&", *(self._byte_of(value, place, bits, node) for value, bits in zip((left, right), known)), node)
+            piece = self._times(item, 2 ** place * scale, node)
+            total = piece if total is None else self._combine_numbers(ast.Add(), total, piece, node)
+        return total
+
+    def _only_bits(self, node):
+        """Nothing else in this statement can use the custom block for & before its answer is read."""
+        stmt = self._statement
+        if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)):
+            inside = stmt
+        elif isinstance(stmt, ast.If):
+            inside = stmt.test
+        else:
+            return False
+        count = 0
+        for item in ast.walk(inside):
+            if isinstance(item, ast.Call) and self._changes_things(item) or hasattr(item, "kitty_gens"):
+                return False
+            count += type(getattr(item, "op", None)) in _BIT_JOINS
+        return count == 1
+
+    def _bit_table(self, sign):
+        """A list that holds every answer for two numbers from 0 to 255, or every power of 2. All sprites share it."""
+        tables = self.project.bit_tables
+        if sign not in tables:
+            name = {"&": ".and", "|": ".or", "^": ".xor", "<<": ".powers"}[sign]
+            name = _unused_name(name, {lst.name for lst in self.project.shared_lists.values()})
+            tables[sign] = Lst(name, self.project.ids.lst(), bit_items(sign), True)
+            self.project.shared_lists[tables[sign].lid] = tables[sign]
+        return tables[sign]
+
+    def _bits_proc(self, node):
+        """The custom block that works out a & b for any two whole numbers, and the variable that holds its answer."""
+        if self.bits_proc is not None:
+            return self.bits_proc
+        params = [Arg("a", "arg0", False), Arg("b", "arg1", False)]
+        proc = Proc(".and", params, True, self._proccode(".and", params))
+        held = self.frame_arg
+        self.frame_arg = None  # one set of variables for the sprite: the block cannot pause or call itself
+        try:
+            answer, left, right, place = (
+                self._bind_var(None, name, 0, False, False, node, keep_local=True) for name in (".and", ".and a", ".and b", ".and place"))
+            self.bits_proc = proc, answer
+            first, second = (Value("arg", param) for param in params)
+            now, rest, worth = Value("var", left), Value("var", right), Value("var", place)
+
+            def math(op, one, other):
+                return self._combine_numbers(op(), *(Value("lit", side) if isinstance(side, int) else side for side in (one, other)), node)
+
+            def shared(one, other):
+                return self._table_item("&", math(ast.Mod, one, 256), math(ast.Mod, other, 256), node)
+
+            def wide(one, other):
+                high = shared(math(ast.FloorDiv, one, 256), math(ast.FloorDiv, other, 256))
+                return math(ast.Add, shared(one, other), math(ast.Mult, high, 256))
+
+            def is_zero(value):
+                return self._binary("operator_equals", "text", "OPERAND1", value, "OPERAND2", Value("lit", 0), True, node)
+
+            def nothing_above(size):
+                """When one side has nothing above these bits, neither does the answer."""
+                return is_zero(math(ast.Mult, math(ast.FloorDiv, first, size), math(ast.FloorDiv, second, size)))
+
+            # What is left goes 16 bits at a time, until one side is 0 or -1.
+            loop = self._new_block("control_repeat_until")
+            ends = is_zero(math(ast.Mult, *(math(ast.Mult, side, math(ast.Add, side, 1)) for side in (now, rest))))
+            self._apply_boolean(loop, "CONDITION", ends, node)
+            body = [
+                self._change_var(answer, math(ast.Mult, wide(now, rest), worth), node),
+                self._store_value(left, math(ast.FloorDiv, now, 65536), node),
+                self._store_value(right, math(ast.FloorDiv, rest, 65536), node),
+                self._store_value(place, math(ast.Mult, worth, 65536), node),
+            ]
+            self._link(body, loop)
+            self.blocks[loop]["inputs"]["SUBSTACK"] = [2, body[0]]
+            long = [
+                self._store_value(left, math(ast.FloorDiv, first, 65536), node),
+                self._store_value(right, math(ast.FloorDiv, second, 65536), node),
+                self._store_value(place, Value("lit", 65536), node), loop,
+                # 0 & b is 0 and -1 & b is b. Both are -(a * b).
+                self._change_var(answer, math(ast.Sub, 0, math(ast.Mult, math(ast.Mult, now, rest), worth)), node),
+            ]
+            more = self._if_else(self._not_value(nothing_above(65536), node), long, [], node)
+            quick = [self._store_value(answer, shared(first, second), node)]
+            slow = [self._store_value(answer, wide(first, second), node), more]
+            self._define_stack(proc, [self._if_else(nothing_above(256), quick, slow, node)], node)
+        finally:
+            self.frame_arg = held
+        return self.bits_proc
+
+    def _flag_test(self, node):
+        """(flags & 128) != 0 as flags % 256 > 127: one remainder and one comparison."""
+        if len(node.ops) != 1 or not isinstance(node.left, ast.BinOp) or not isinstance(node.left.op, ast.BitAnd):
+            return None
+        value, mask, aim = node.left.left, kitty_fast.whole_number(node.left.right), kitty_fast.whole_number(node.comparators[0])
+        if mask is None:
+            value, mask = node.left.right, kitty_fast.whole_number(node.left.left)
+        if mask is None or mask <= 0 or aim is None or len(_bit_runs(mask)) != 1:
+            return None
+        low, high = _bit_runs(mask)[0]
+        one = high == low + 1 and aim == mask
+        if (aim == 0 and isinstance(node.ops[0], (ast.NotEq, ast.Gt))) or (one and isinstance(node.ops[0], ast.Eq)):
+            op, bound = ast.Gt(), 2 ** low - 1
+        elif (aim == 0 and isinstance(node.ops[0], ast.Eq)) or (one and isinstance(node.ops[0], ast.NotEq)):
+            op, bound = ast.Lt(), 2 ** low
+        else:
+            return None
+        if not 0 <= self._possible_bits(value) < 2 ** high:
+            value = self._mark(ast.BinOp(left=value, op=ast.Mod(), right=self._mark(ast.Constant(value=2 ** high), node)), node)
+        return self._mark(ast.Compare(left=value, ops=[op], comparators=[self._mark(ast.Constant(value=bound), node)]), node)
 
     def _negate_number(self, value, node):
         if value.kind == "lit" and _is_number(value.data):
@@ -5946,6 +6250,7 @@ class Target:
     def _compile_compare(self, node):
         if len(node.ops) != 1 and not node.ops:
             self._error(node, "empty comparison")
+        node = self._flag_test(node) or node
         left = self._compile_expr(node.left)
         current = None
         for op, comparator in zip(node.ops, node.comparators):
@@ -6091,6 +6396,9 @@ class Target:
         else:
             heads, index = self._reusable_number(index, stmt)
             again = index
+        if type(stmt.op) in kitty_syntax.BIT_SIGNS:
+            self._hoist(heads)  # working out the bits can read the item before the statement's own blocks run
+            heads = []
         current = read(lst, index, stmt)
         if id(stmt.target) in self._early:
             self._hoist(heads)
@@ -7020,6 +7328,9 @@ class Target:
     def _dict_aug(self, mapping, key_node, stmt):
         key = self._compile_expr(key_node)
         heads, key = self._pin_value(key, stmt)
+        if type(stmt.op) in kitty_syntax.BIT_SIGNS:
+            self._hoist(heads)
+            heads = []
         current = self._item_value(mapping.values, self._item_number(mapping.keys, key, stmt), stmt)
         if id(stmt.target) in self._early:
             self._hoist(heads)
@@ -9716,6 +10027,8 @@ def _loop_can_return(stmt):
 def _expr_is_boolean(node):
     if isinstance(node, (ast.Compare, ast.BoolOp)):
         return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, _BIT_JOINS):
+        return _expr_is_boolean(node.left) and _expr_is_boolean(node.right)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return True
     if isinstance(node, ast.Constant) and isinstance(node.value, bool):
@@ -10045,6 +10358,8 @@ def _worked_out(node, values):
             return left // right
         if isinstance(node.op, ast.Mod):
             return left % right
+        if type(node.op) in kitty_fast.BIT_MATH:
+            return kitty_fast.BIT_MATH[type(node.op)](left, right)
     raise ValueError("not a sum of numbers and names")
 
 
@@ -10126,6 +10441,70 @@ def _is_number(value):
 def _is_text(value):
     """Kitty can see from the code that this value is text."""
     return value.kind == "lit" and isinstance(value.data, str) or getattr(value, "text", False)
+
+
+def bit_items(sign):
+    """What Kitty's table for a bitwise operator holds."""
+    if sign == "<<":
+        return [float(2 ** place) if place > 53 else 2 ** place for place in range(_LAST_POWER + 1)]
+    math = next(kitty_fast.BIT_MATH[op] for op in _BIT_JOINS if kitty_syntax.BIT_SIGNS[op] == sign)
+    return [math(left, right) for left in range(256) for right in range(256)]
+
+
+def _is_condition_value(value):
+    return value.boolean or value.kind == "arg" and value.data.boolean or value.kind == "lit" and isinstance(value.data, bool)
+
+
+def _bit_runs(mask):
+    """The runs of ones in a mask, from the right: 0b1100111 is [(0, 3), (5, 7)]. The last run of a negative mask never ends."""
+    runs, place = [], 0
+    while mask not in (0, -1):
+        if mask & 1:
+            low = place
+            while mask & 1 and mask != -1:
+                mask >>= 1
+                place += 1
+            if mask == -1:
+                return [*runs, (low, None)]
+            runs.append((low, place))
+        else:
+            mask >>= 1
+            place += 1
+    return [*runs, (place, None)] if mask else runs
+
+
+def _mask_work(mask, known, scale=1, single=True, table=False):
+    """The cheapest way to work out x & mask, as (price, way, the mask to use). known: the bits that x can have.
+
+    single: x can be read more than once. table: the table is worth its 65536 items for one mask that saves enough.
+    """
+    price = _BIT_PRICES
+    joined = price["add"] + price["read"]
+    found = []
+    # A bit that x never has can be in the mask or not, whichever makes a simpler mask.
+    for choice in dict.fromkeys((mask, mask & known, mask | ~known)):
+        if choice == -1:
+            return (price["times"] if scale != 1 else 0), "all", choice
+        runs = _bit_runs(choice)
+        copy = 0 if single else price["copy"]
+        times = price["times"] if scale != 1 else 0
+        cost = sum(
+            (price["divide"] if low else 0) + (0 if high is None else price["remainder"]) + (price["times"] if low else times)
+            for low, high in runs) + (len(runs) - 1) * joined
+        found.append((cost + (copy if len(runs) > 1 else 0), 0, "runs", choice))
+        parts = [end for run in runs for end in run if end != 0]
+        cost = sum(price["remainder"] for end in parts if end is not None) + (len(parts) - 1) * joined + times
+        found.append((cost + copy, 1, "remainders", choice))
+        if choice < 0:
+            found.append((_mask_work(~choice, -1, 1, True, table)[0] + joined + times + copy, 2, "without", choice))
+        else:
+            places = [place for place in range(0, choice.bit_length(), 8) if choice >> place & 255]
+            cost = sum(
+                (price["divide"] if place else 0) + (0 if 0 <= known >> place < 256 else price["remainder"]) + price["add"] + price["item"]
+                + (price["times"] if place else times) for place in places) + (len(places) - 1) * joined
+            found.append((cost + (copy if len(places) > 1 else 0) + (60 if table else 500), 3, "table", choice))
+    cost, _order, way, choice = min(found)
+    return cost, way, choice
 
 
 def _either_text(left, right):

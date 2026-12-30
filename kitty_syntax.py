@@ -22,6 +22,9 @@ NOTHING = "None"  # what None is in Scratch
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda)
 _BLOCKS = {"block", "number", "boolean"}
+# The bitwise operators.
+BIT_SIGNS = {ast.BitAnd: "&", ast.BitOr: "|", ast.BitXor: "^", ast.LShift: "<<", ast.RShift: ">>"}
+_TESTING = {"wait_until", "repeat_until", "while_"}  # kitty blocks whose one input is a test
 LOOP_BLOCKS = {"repeat", "forever", "repeat_until", "while_", "for_each"}  # used with `with`
 _SPRITES = {"sprite", "stage"}
 
@@ -141,6 +144,8 @@ def _ends(stmts):
 
 
 def _is_condition(node):
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)) and _is_condition(node.left) and _is_condition(node.right)
     if isinstance(node, ast.IfExp):
         return _is_condition(node.body) and _is_condition(node.orelse)
     if isinstance(node, ast.UnaryOp):
@@ -148,10 +153,22 @@ def _is_condition(node):
     return isinstance(node, (ast.Compare, ast.BoolOp)) or (isinstance(node, ast.Constant) and isinstance(node.value, bool))
 
 
+def _tested(node):
+    """A test, where bits count as true unless they are all 0: if flags & 4 is if (flags & 4) != 0."""
+    if isinstance(node, ast.BoolOp):
+        node.values = [_tested(value) for value in node.values]
+    elif isinstance(node, ast.IfExp):
+        node.body, node.orelse = _tested(node.body), _tested(node.orelse)
+    elif isinstance(node, ast.BinOp) and type(node.op) in BIT_SIGNS or isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+        if not _is_condition(node):
+            return _at(ast.Compare(left=node, ops=[ast.NotEq()], comparators=[_const(0, node)]), node)
+    return node
+
+
 # ------------------------------------------------------------------ one file at a time
 
 class Keywords(ast.NodeTransformer):
-    """None, is, del, async, and await, and the rules for where yield can go."""
+    """None, is, del, async, and await, bits as a test, and the rules for where yield can go."""
 
     def __init__(self):
         self.around = []  # the functions and classes this code is inside
@@ -162,6 +179,25 @@ class Keywords(ast.NodeTransformer):
     def visit_Compare(self, node):
         self.generic_visit(node)
         node.ops = [Same() if isinstance(op, ast.Is) else NotSame() if isinstance(op, ast.IsNot) else op for op in node.ops]
+        return node
+
+    def _visit_test(self, node):
+        self.generic_visit(node)
+        node.test = _tested(node.test)
+        return node
+
+    visit_If = visit_While = visit_IfExp = visit_Assert = _visit_test
+
+    def visit_UnaryOp(self, node):
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Not):
+            node.operand = _tested(node.operand)
+        return node
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _TESTING and isinstance(node.func.value, ast.Name) and len(node.args) == 1:
+            node.args = [_tested(node.args[0])]
         return node
 
     def visit_Delete(self, node):
@@ -283,7 +319,9 @@ class Keywords(ast.NodeTransformer):
     def visit_comprehension(self, node):
         if node.is_async:
             raise Problem(node.target, "write for without async")
-        return self.generic_visit(node)
+        self.generic_visit(node)
+        node.ifs = [_tested(test) for test in node.ifs]
+        return node
 
     # -- yield
 

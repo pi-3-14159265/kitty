@@ -60,6 +60,7 @@ kitty.say(double(4))
 | `def name(...):` | Named function or custom block |
 | `return value` | Return a number or text value |
 | `int(x)`, `float(x)`, `str(x)`, `chr(x)` | Convert between numbers and text |
+| `&` `\|` `^` `~` `<<` `>>` | Bitwise math on whole numbers |
 
 | Kitty API | Scratch operation |
 | --- | --- |

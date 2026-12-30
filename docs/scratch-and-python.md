@@ -71,6 +71,7 @@ at `0`. To read the first Kitty list item, use `items[0]`.
 | join [apple] [banana] | `"apple" + "banana"` |
 | round (3.7) | `round(3.7)` |
 | No single block | `int(3.7)`, `float("2.5")`, `str(5)`, `chr(65)` |
+| No single block | `a & b`, `a \| b`, `a ^ b`, `~a`, `a << 1`, `a >> 1` |
 
 See [Convert values](values-and-math.md#convert-values-int-float-str-and-chr).
 

@@ -48,6 +48,7 @@ then compiles a Scratch 3 `.sb3` project.
 - [LEGO WeDo 2.0](wedo.md)
 - [Hidden and hacked blocks](hidden-blocks.md)
 - [Costumes, sounds, and names](costumes-sounds-and-names.md)
+- [Bitwise math](values-and-math.md#bitwise-math)
 - [Bitmap images (PNG and JPG)](costumes-sounds-and-names.md#bitmap-images-png-and-jpg)
 
 The README at the repository root is a quick project overview. These pages are the maintained documentation source and can be published to the GitHub Wiki.

@@ -946,6 +946,129 @@ def run_machine():
     expect("count down", left == 4321)
 
 
+def bits_set(n):
+    count = 0
+    while n != 0:
+        count += n & 1
+        n >>= 1
+    return count
+
+
+def flip(mask):
+    global acc
+    acc ^= mask
+    return acc
+
+
+def has(flags, mask):
+    return flags & mask != 0
+
+
+def shared_bits(a, b):
+    """Calls itself, so each call keeps its own a and b."""
+    if a & b == 0:
+        return 0
+    return (a & b & 1) + shared_bits(a >> 1, b >> 1)
+
+
+def places(n):
+    for place in range(8):
+        yield n >> place & 1
+
+
+def run_bits():
+    global area, acc
+    area = "bits"
+    # Every pair takes each path: bytes, 16 bits, more than 16, and below zero.
+    numbers = [0, 1, 90, 255, 256, 40000, 65535, 74565, 3735928559, -1, -2, -200, -70000]
+    both = 0
+    either = 0
+    one = 0
+    for a in numbers:
+        for b in numbers:
+            both = (both * 3 + (a & b)) % 1000003
+            either = (either * 3 + (a | b)) % 1000003
+            one = (one * 3 + (a ^ b)) % 1000003
+    expect("and", both == 189297)
+    expect("or", either == 537204)
+    expect("xor", one == 347907)
+    masks = 0
+    shifts = 0
+    for a in numbers:
+        masks = (masks * 3 + (a & 15) + (a & 165) + (a & -8) + (a | 128) + (a ^ 90) + ~a) % 1000003
+        shifts = (shifts * 3 + (a >> 4) + (a << 3)) % 1000003
+        for n in range(0, 20, 6):
+            shifts = (shifts * 3 + (a >> n) + (a << n)) % 1000003
+    expect("masks", masks == 523380)
+    expect("shifts", shifts == 451015)
+    expect("literal", 0b1100 & 0b1010 | 1 == 9)
+    expect("literal shift", 1 << 10 == 1024)
+    n = 200
+    n &= 0xF0
+    n |= 5
+    n ^= 0xFF
+    n <<= 2
+    n >>= 1
+    expect("assign", n == 116)
+    n = 183
+    expect("rotate", (n << 1 | n >> 7) & 0xFF == 111)
+    high = 18
+    low = 52
+    expect("word", high << 8 | low == 4660)
+    expect("not byte", ~n & 0xFF == 72)
+    expect("lowest", n + 1 & -(n + 1) == 8)
+    expect("count", bits_set(n) == 6)
+    expect("own values", shared_bits(0b110111, 0b111101) == 4)
+    for i in range(1, 4):
+        n = n * 4 + bits_set(numbers[i])
+    expect("count loop", n == 11752)
+    acc = 12
+    n = acc & flip(6)
+    expect("order", n * 100 + acc == 810)
+    n = flip(3) | acc
+    expect("order call", n == 9)
+    seen = 0
+    if n & 8:
+        seen += 1
+    if n & 4:
+        seen += 10
+    if not n & 2:
+        seen += 100
+    if has(n, 1) and not has(n, 6):
+        seen += 1000
+    seen += 10000 if n & 1 else 20000
+    expect("tests", seen == 11101)
+    kitty.wait_until(n & 1)
+    with kitty.while_(n & 3):
+        n += 1
+    expect("while_", n == 12)
+    over = n > 10
+    seen = 0
+    if over & (n < 20) and not over ^ True:
+        seen = 1
+    expect("bools", seen == 1)
+    expect("two conditions", (n > 3) & (n < 20))
+    expect("bool numbers", (n > 3) + (over & True) == 2)
+    memory[n & 7] = 0x1F3 & 0xFF
+    memory[n & 7] |= 4
+    memory[(n & 7) + 1] = 1
+    expect("item", memory[4] == 247)
+    expect("two items", memory[5] << 8 | memory[4] == 503)
+    screen[n & 1][n >> 2] = 6
+    screen[0][3] ^= 5
+    expect("grid", screen[0][3] == 3)
+    flags = {"ada": 12, "bea": 3}
+    flags["ada"] &= flags["bea"] | 8
+    flags["bea"] <<= n & 7
+    expect("dict", flags["ada"] * 100 + flags["bea"] == 848)
+    odd = [v for v in numbers if v & 1]
+    expect("comprehension", len(odd) == 6)
+    seen = 0
+    for bit in places(0b10110010):
+        seen = seen << 1 | bit
+    expect("generator", seen == 77)
+
+
 def run_dicts():
     global area
     area = "dicts"
@@ -1845,6 +1968,7 @@ run_joins()
 run_grids()
 run_made_grids()
 run_machine()
+run_bits()
 run_dicts()
 run_try()
 run_finally()

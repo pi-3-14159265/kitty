@@ -20,6 +20,7 @@ answers. Where that cannot be shown, the code is left as it was.
 import ast
 import copy
 import math
+import operator
 
 # Blocks that hand the turn to other scripts. Code around them stays in its own custom block.
 _WAITS = {
@@ -153,7 +154,93 @@ def _boolean_expr(node):
         return all(_boolean_expr(value) for value in node.values)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+        return _boolean_expr(node.left) and _boolean_expr(node.right)
     return isinstance(node, ast.Constant) and isinstance(node.value, bool)
+
+
+# ------------------------------------------------------------------ the bits a number can have
+
+BIT_MATH = {
+    ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor, ast.LShift: operator.lshift, ast.RShift: operator.rshift,
+}
+
+
+def whole_number(node):
+    """The whole number that is written here, or None."""
+    value = _value_of(node)
+    return value if isinstance(value, int) else None
+
+
+def _up_to(value):
+    """Every bit that a number from 0 to value can have."""
+    return (1 << value.bit_length()) - 1
+
+
+def possible_bits(node, leaf=lambda node: -1):
+    """A number with a 1 for every bit that node can have.
+
+    It is negative when node can be negative, or can be anything. leaf answers for what is not an operator. Only a
+    whole number has bits, so for a value that can have a fraction the answer says nothing.
+    """
+    value = _value_of(node)
+    if value is not None:
+        return value if isinstance(value, int) and abs(value) <= 2 ** 53 else -1
+    if _boolean_expr(node):
+        return 1
+    if isinstance(node, ast.IfExp):
+        return possible_bits(node.body, leaf) | possible_bits(node.orelse, leaf)
+    if isinstance(node, ast.BinOp):
+        return joined_bits(node.op, possible_bits(node.left, leaf), possible_bits(node.right, leaf), whole_number(node.right))
+    if isinstance(node, (ast.UnaryOp, ast.Constant)):
+        return -1
+    return leaf(node)
+
+
+def joined_bits(op, left, right, amount):
+    """The bits that left op right can have. amount: the number on the right, when it is written there."""
+    found = _joined_bits(op, left, right, amount)
+    return found if found < 2 ** 53 else -1
+
+
+def _joined_bits(op, left, right, amount):
+    positive = left >= 0 and right >= 0
+    power = amount.bit_length() - 1 if amount is not None and amount > 0 and amount & (amount - 1) == 0 else None
+    if isinstance(op, ast.BitAnd):
+        return left & right
+    if isinstance(op, (ast.BitOr, ast.BitXor)):
+        return left | right
+    if isinstance(op, ast.LShift):
+        if amount is not None:
+            return left << amount if 0 <= amount <= 64 else -1
+        return _up_to(left << right) if positive and right <= 64 else -1
+    if isinstance(op, ast.RShift):
+        if amount is not None:
+            return left >> amount if 0 <= amount <= 1023 else -1
+        return _up_to(left) if left >= 0 else -1
+    if isinstance(op, (ast.Add, ast.Sub)):
+        if left & right == 0 and isinstance(op, ast.Add):
+            return left | right  # nothing carries
+        # Zeros that both sides end with stay.
+        zeros = -((left | right) & -(left | right)) if left | right else 0
+        return _up_to(left + right) & zeros if positive and isinstance(op, ast.Add) else zeros
+    if isinstance(op, ast.Mult):
+        if power is not None:
+            return left << power
+        return _up_to(left * right) if positive else -1
+    if isinstance(op, ast.FloorDiv):
+        if power is not None:
+            return left >> power
+        if amount is not None:
+            return _up_to(left // amount) if left >= 0 and amount > 0 else -1
+        return _up_to(left) if positive else -1
+    if isinstance(op, ast.Mod):
+        if power is not None:
+            return left & (amount - 1)
+        if amount is not None and amount > 0:
+            return _up_to(min(left, amount - 1) if left >= 0 else amount - 1)
+        return _up_to(min(left, right) if left >= 0 else right) if right >= 0 else -1
+    return -1
 
 
 # ------------------------------------------------------------------ work out constants
@@ -174,7 +261,7 @@ class _Fold(ast.NodeTransformer):
 
     def visit_BinOp(self, node):
         self.generic_visit(node)
-        if isinstance(node.op, (ast.Mod, ast.Mult, ast.Sub, ast.Div, ast.FloorDiv)):
+        if isinstance(node.op, (ast.Mod, ast.Mult, ast.Sub, ast.Div, ast.FloorDiv, *BIT_MATH)):
             # These read their inputs as numbers anyway, so adding 0 first changes nothing.
             node.left = self._without_zero(node.left)
             if not isinstance(node.op, ast.Mult):
@@ -195,9 +282,13 @@ class _Fold(ast.NodeTransformer):
                 value = left // right
             elif isinstance(node.op, ast.Mod):
                 value = left % right
+            elif type(node.op) in BIT_MATH and isinstance(left, int) and isinstance(right, int) and abs(right) < 2 ** 53:
+                if isinstance(node.op, ast.LShift) and right > 1023:
+                    return node
+                value = BIT_MATH[type(node.op)](left, right)
             else:
                 return node
-        except (ZeroDivisionError, OverflowError):
+        except (ZeroDivisionError, OverflowError, ValueError):
             return node
         if isinstance(value, complex) or value != value or abs(value) > 2 ** 53:
             return node
@@ -248,6 +339,8 @@ class _Fold(ast.NodeTransformer):
         self.generic_visit(node)
         if isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, bool):
             return ast.copy_location(ast.Constant(value=not node.operand.value), node)
+        if isinstance(node.op, ast.Invert) and whole_number(node.operand) is not None:
+            return _const(~whole_number(node.operand), node)
         return node
 
     def visit_If(self, node):
@@ -1378,6 +1471,9 @@ class Plan:
         self.framed = self._find_framed(set(waits_on))
         self._choose_lists()
         self._find_lows()
+        # Only code with a bitwise operator asks which bits a number can have.
+        code = [*self.functions, *self.scripts]
+        self.bits = _Bits(self) if any(type(getattr(node, "op", None)) in BIT_MATH for item in code for node in ast.walk(item)) else None
 
     # -- reading the code
 
@@ -1770,6 +1866,10 @@ class Plan:
     # -- the lowest value each number can have
 
     _LOWEST = -8  # below this, a number is taken to have no lowest value
+    _MOST = 2 ** 40  # a number that can have this bit is taken to have any
+    _NONE = math.inf  # the lowest value of a name that never gets one
+    _ANY = -math.inf  # nothing is known, or it may be text
+    _join = staticmethod(lambda values: min(values, default=math.inf))
 
     def _lower(self, key, value):
         """Note that key can be as low as value."""
@@ -1786,12 +1886,12 @@ class Plan:
         self.low = {}
         self.sure = {}
         self._find_guards()
-        unknown = -math.inf
+        unknown = self._ANY
         for name, value in self.declared.items():
             if value[0] == "value":
                 self._lower((None, name), self._constant_low(value[1]))
             if value[0] == "list":
-                self._lower((None, name, "items"), min([self._constant_low(item) for item in value[2]], default=math.inf))
+                self._lower((None, name, "items"), self._join([self._constant_low(item) for item in value[2]]))
         for key in self.uses:
             if key[0] is None and (key[1] in self.strings or key[1] in self.unknown_vars):
                 self._lower(key, unknown)
@@ -1937,13 +2037,12 @@ class Plan:
         parent = self.parents.get(id(node))
         if isinstance(parent, ast.Assign) and parent.targets[0] is node:
             if isinstance(parent.value, (ast.List, ast.ListComp, ast.Dict, ast.Set, ast.SetComp, ast.Tuple)):
-                return math.inf
+                return self._NONE
             return self.lowest(parent.value, scope)
         if isinstance(parent, ast.AugAssign):
-            now = max(self.low.get(key, math.inf), self.sure.get(id(node), -math.inf))
-            if self.low.get(key, math.inf) == math.inf:
-                return math.inf
-            return self._combined(parent.op, now, parent.value, scope)
+            if key not in self.low:
+                return self._NONE
+            return self._combined(parent.op, self._now(key, node), parent.value, scope)
         if isinstance(parent, ast.For) and parent.target is node:
             return self._loop_low(parent.iter, scope)
         loop = self.parents.get(id(parent))
@@ -1952,34 +2051,44 @@ class Plan:
             and isinstance(loop.iter, ast.Call) and getattr(loop.iter.func, "id", None) == "enumerate" and loop.iter.args
         ):
             if parent.elts[0] is node:
-                return 0 if len(loop.iter.args) == 1 else self.lowest(loop.iter.args[1], scope)
+                return self._count_low(loop.iter.args[1] if len(loop.iter.args) > 1 else None, scope)
             return self._loop_low(loop.iter.args[0], scope)
-        return -math.inf
+        return self._ANY
+
+    def _now(self, key, node):
+        """How low the name can be when this statement reads it."""
+        return max(self.low[key], self.sure.get(id(node), -math.inf))
+
+    def _count_low(self, start, scope):
+        return 0 if start is None else self.lowest(start, scope)
 
     def _loop_low(self, source, scope):
         if isinstance(source, ast.Call) and isinstance(source.func, ast.Name) and source.func.id == "range" and not source.keywords:
             args = source.args
             step = _value_of(args[2]) if len(args) == 3 else 1
             if step is None or step == 0 or not args:
-                return -math.inf
-            if step > 0:
-                return 0 if len(args) == 1 else self.lowest(args[0], scope)
-            return self.lowest(args[1], scope) + 1
+                return self._ANY
+            return self._range_low(args, step, scope)
         key = self.key(source, scope)
-        return self._items_low(key) if key is not None else -math.inf
+        return self._items_low(key) if key is not None else self._ANY
+
+    def _range_low(self, args, step, scope):
+        if step > 0:
+            return 0 if len(args) == 1 else self.lowest(args[0], scope)
+        return self.lowest(args[1], scope) + 1
 
     def _items_low(self, key):
         key = self.aliases.get(key, key)
         if self.direct.get(key) != "list":
-            return -math.inf
-        return self.low.get((*key, "items"), math.inf)
+            return self._ANY
+        return self.low.get((*key, "items"), self._NONE)
 
     def _items_lower(self, node, key):
         """Lower the bound of a list's items by what this use can put in it."""
         target = self.aliases.get(key, key)
         items = (*target, "items")
         if target not in self.direct:
-            self._lower((*key, "items"), -math.inf)
+            self._lower((*key, "items"), self._ANY)
             return
         scope = self.where.get(id(node))
         parent = self.parents.get(id(node))
@@ -1998,7 +2107,7 @@ class Plan:
         elif isinstance(parent, ast.Call) and self._param_of(node) is None and getattr(parent.func, "id", None) != "len":
             if not (isinstance(parent.func, ast.Attribute) and parent.func.attr in {"extend", "join"}) \
                     and getattr(parent.func, "id", None) not in {"enumerate", "zip", "list"}:
-                self._lower(items, -math.inf)
+                self._lower(items, self._ANY)
         elif isinstance(parent, ast.Subscript):
             top = parent
             while isinstance(self.parents.get(id(top)), ast.Subscript) and self.parents[id(top)].value is top:
@@ -2007,23 +2116,22 @@ class Plan:
             if isinstance(above, ast.Assign) and top in above.targets:
                 self._lower(items, self.lowest(above.value, scope))
             elif isinstance(above, ast.AugAssign) and above.target is top:
-                now = self.low.get(items, math.inf)
-                if now != math.inf:
-                    self._lower(items, self._combined(above.op, now, above.value, scope))
+                if items in self.low:
+                    self._lower(items, self._combined(above.op, self.low[items], above.value, scope))
             elif not isinstance(top.ctx, ast.Load):
-                self._lower(items, -math.inf)
+                self._lower(items, self._ANY)
 
     def _list_low(self, value, scope):
         if isinstance(value, (ast.List, ast.Tuple)):
-            return min((
+            return self._join(
                 self._list_low(item, scope) if isinstance(item, (ast.List, ast.Tuple)) else self.lowest(item, scope)
-                for item in value.elts), default=math.inf)
+                for item in value.elts)
         if isinstance(value, ast.Call) and value.args:
             value = value.args[0]
         if isinstance(value, ast.Subscript):
             value = value.value
         key = self.key(value, scope)
-        return self._items_low(key) if key is not None else -math.inf
+        return self._items_low(key) if key is not None else self._ANY
 
     def _combined(self, op, left, right_node, scope):
         """How low left op right can be, for a left side that is never below left."""
@@ -2035,8 +2143,12 @@ class Plan:
             return left - taken if taken is not None else -math.inf
         if isinstance(op, ast.Mod):
             return 0 if right >= 0 else -math.inf
-        if isinstance(op, (ast.Mult, ast.Div, ast.FloorDiv)):
+        if isinstance(op, (ast.Mult, ast.Div, ast.FloorDiv, ast.BitOr, ast.BitXor)):
             return 0 if left >= 0 and right >= 0 else -math.inf
+        if isinstance(op, ast.BitAnd):
+            return 0 if left >= 0 or right >= 0 else -math.inf
+        if isinstance(op, (ast.LShift, ast.RShift)):
+            return 0 if left >= 0 else -math.inf
         return -math.inf
 
     def lowest(self, node, scope):
@@ -2099,6 +2211,106 @@ class Plan:
         if fn is not None and id(fn) not in self.scopes:
             return False
         return self.lowest(node, self.scopes[id(fn)] if fn is not None else None) >= 0
+
+    def possible_bits(self, node, fn):
+        """A number with a 1 for every bit that node can have, or a negative number when nothing is known."""
+        if self.bits is None or fn is not None and id(fn) not in self.scopes:
+            return possible_bits(node)
+        return self.bits.lowest(node, self.scopes[id(fn)] if fn is not None else None)
+
+
+class _Bits(Plan):
+    """The same questions as Plan asks about how low a name can be, about which bits it can have."""
+
+    _NONE = 0
+    _ANY = -1
+
+    def __init__(self, plan):
+        self.__dict__.update(plan.__dict__)
+        self.bits = None
+        self._find_lows()
+
+    @staticmethod
+    def _join(values):
+        found = 0
+        for value in values:
+            found |= value
+        return found
+
+    def _lower(self, key, value):
+        if key is None:
+            return
+        now = self.low.get(key)
+        value |= now or 0
+        if value >= self._MOST:
+            value = -1  # it keeps growing
+        if value != now:
+            self.low[key] = value
+            self._changed = True
+
+    def _find_guards(self):
+        """A test such as while j >= 0 says nothing about bits."""
+
+    @staticmethod
+    def _constant_low(value):
+        if isinstance(value, bool):
+            return 1
+        return value if isinstance(value, int) and abs(value) <= 2 ** 53 else -1
+
+    def _now(self, key, node):
+        return self.low[key]
+
+    def _count_low(self, start, scope):
+        return -1
+
+    def _range_low(self, args, step, scope):
+        first, last = (args[0], args[1]) if len(args) > 1 else (None, args[0])
+        begin = 0 if first is None else self.lowest(first, scope)
+        if step < 0:
+            end = whole_number(last)
+            return _up_to(begin) if begin >= 0 and end is not None and end >= -1 else -1
+        end = self.lowest(last, scope)
+        if begin < 0 or end < 0:
+            return -1
+        limit = whole_number(last)
+        return _up_to(max(begin, end if limit is None else limit - 1))
+
+    def _combined(self, op, left, right_node, scope):
+        return joined_bits(op, left, self.lowest(right_node, scope), whole_number(right_node))
+
+    def lowest(self, node, scope):
+        return possible_bits(node, lambda leaf: self._leaf(leaf, scope))
+
+    def _leaf(self, node, scope):
+        key = self.key(node, scope)
+        if key is not None:
+            if key not in self.uses or key in self.kinds or not self._has_value(key):
+                return -1
+            return self.low.get(key, 0)
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+            base = node.value
+            while isinstance(base, ast.Subscript):
+                base = base.value
+            key = self.key(base, scope)
+            return self._items_low(key) if key is not None else -1
+        if isinstance(node, ast.Call):
+            fn = self.callee(node) if id(node) in self.where else None
+            if fn is not None:
+                if self._decorated_boolean(fn):
+                    return 1
+                if not any(isinstance(item, ast.Return) for item in _own_nodes(fn.body)):
+                    return -1
+                return self.low.get((id(fn), None, "answer"), 0)
+            if isinstance(node.func, ast.Name) and not self._known_name(node.func) and node.func.id in {"int", "abs", "round"} and len(node.args) == 1:
+                bits = self.lowest(node.args[0], scope)
+                return bits if bits >= 0 else -1
+            if (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "random" and len(node.args) == 2 and not node.keywords
+                and isinstance(node.func.value, ast.Name) and node.func.value.id != self.receiver and not self._known_name(node.func)
+            ):
+                ends = [whole_number(arg) for arg in node.args]
+                return _up_to(max(ends)) if None not in ends and min(ends) >= 0 else -1
+        return -1
 
 
 # ------------------------------------------------------------------ questions about one function

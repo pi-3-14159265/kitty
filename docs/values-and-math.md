@@ -14,7 +14,7 @@ score //= 2
 score %= 2
 ```
 
-`+=` and `-=` are Scratch's change block. `*=`, `/=`, `//=`, and `%=` set the variable to that result. `//` is floor of the division.
+`+=` and `-=` are Scratch's change block. `*=`, `/=`, `//=`, `%=`, and the [bitwise ones](#bitwise-math) set the variable to that result. `//` is floor of the division.
 
 `+`, `-`, `*`, `/`, `//`, and `%` are the operator blocks. `+` on text joins text, when Kitty can see that it is text: see [Add or join](#add-or-join). There is no number block named `kitty.add`. `kitty.add` adds an item to a list.
 
@@ -29,6 +29,45 @@ Comparisons are `>`, `<`, `>=`, `<=`, `==`, and `!=`. `and`, `or`, and `not` are
 if score > 10 and kitty.touching("edge"):
     kitty.hide()
 ```
+
+### Bitwise math
+
+`&`, `|`, `^`, `~`, `<<`, and `>>` work on whole numbers and give the same answers as Python, below zero too. So do `&=`, `|=`, `^=`, `<<=`, and `>>=`.
+
+```python
+flags = 0
+
+def set_carry(total):
+    global flags
+    if total & 0x100:
+        flags |= 1
+    else:
+        flags &= ~1
+```
+
+| Python | What it does |
+| --- | --- |
+| `a & b` | Keeps the bits that both have |
+| `a \| b` | Keeps the bits that either has |
+| `a ^ b` | Keeps the bits that only one has |
+| `~a` | Turns every bit over, which is `-a - 1` |
+| `a << n` | Moves the bits up: `a * 2 ** n` |
+| `a >> n` | Moves the bits down: `a // 2 ** n` |
+
+`if`, `while`, `not`, and `kitty.wait_until` take bits as a test, as in `if flags & 1:`. The test is true when the answer is not 0.
+
+`&`, `|`, and `^` also join two conditions, as in `(a > 1) & (b > 1)`. Put each condition in parentheses. `and` and `or` are easier to read and make the same blocks.
+
+Numbers can be written as `0xFF`, `0b1010`, or `0o17`.
+
+Limits:
+
+- Both sides must be whole numbers. A fraction, or text that is not a number, gives a wrong answer with no error when it comes up while the project runs. Use `int(x) & 3`.
+- Answers are exact up to 9007199254740991, which is `2 ** 53 - 1`. Python has no limit. Use `(a << 8) & 0xFFFF` to keep a number small.
+- A shift is from 0 to 1023 places.
+- `&`, `|`, and `^` do not work on [sets](tuples-and-sets.md) or dictionaries.
+
+Scratch has no bitwise blocks, so Kitty builds these from math and lists. See [Bitwise math in fast builds](fast.md#bitwise-math) for what each one costs.
 
 ### None
 

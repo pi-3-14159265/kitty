@@ -38,6 +38,9 @@ These are not ordinary Python objects:
 - `+` between two variables adds them, even when they hold text. Write `str(first) + last` to join. See [Add or join](values-and-math.md#add-or-join).
 - `int` and `float` give 0 for text that is not a number, instead of an error.
 - `chr` of a number worked out while the project runs knows 9 to 255.
+- `&`, `|`, `^`, `~`, `<<`, and `>>` take whole numbers and are exact up to
+  `2 ** 53 - 1`. They do not work on sets or dictionaries. See
+  [Bitwise math](values-and-math.md#bitwise-math).
 
 - `None` is the text `None`. See [None](values-and-math.md#none).
 - Generators hand out numbers and text, and keep some of their own limits. See

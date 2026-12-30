@@ -58,6 +58,33 @@ run fewer blocks. These are measured times in billionths of a second:
 | `repeat until not (i < 200)` | 650 |
 | `forever` with `if`, `stop this script` | 670 |
 
+### Bitwise math
+
+Scratch has no bitwise blocks. This is what each operator adds to `r = a`, in
+billionths of a second:
+
+| Python | Normal build | `--fast` |
+| --- | --- | --- |
+| `a & 15`, `a >> 4`, `a << 4`, `~a` | 90 to 190 | 110 to 170 |
+| `a & 0x80`, `a \| 0x80`, `a ^ 0xFF` | 190 to 390 | 60 to 230 |
+| `a << n`, `a >> n` | 470 | 370 |
+| `a & b`, `a \| b`, `a ^ b`, both from 0 to 255 | 2,900 to 3,500 | 350 to 560 |
+| the same, both from 0 to 65535 | 5,600 | 1,500 |
+| the same, 32 bits | 15,000 | 14,000 |
+
+`--fast` works out which bits each number can have. When it knows that both
+sides of `a & b` are from 0 to 255, it looks the answer up in a list. In other
+cases it calls a custom block, as a normal build does for any two variables.
+
+To help it, mask a number when you store it: `a = (a + b) & 0xFF`. If every line
+that sets `a` does that, Kitty knows that `a` is a byte. The same goes for lists,
+as in `memory[i] = value & 0xFF`. `high << 8 | low` becomes one multiply and one
+add when both are bytes.
+
+The lists are `.and`, `.or`, and `.xor`, with 65,536 items each, and `.powers`.
+Kitty adds only the ones your project needs. Each adds about 10 KB to the
+`.sb3`. `kitty decomp` writes them as `&`, `|`, `^`, and `<<` again.
+
 ## What --fast changes
 
 - **Functions.** A small function, or one called from a single place, is
@@ -73,6 +100,8 @@ run fewer blocks. These are measured times in billionths of a second:
 - **Lists and grids.** A list that is always the same list becomes one ordinary
   Scratch list. Other lists stay in a shared list. A grid needs plain numbers
   or names that never change for its sizes, as in `[[0] * 8 for _ in range(6)]`.
+- **Bitwise math.** Bytes are looked up in a list. See
+  [Bitwise math](#bitwise-math).
 - **Indexes.** `items[i]` checks for `i` below 0. When `i` can never be below 0,
   the check goes.
 - **`return`.** It becomes `stop this script`.
@@ -111,7 +140,7 @@ def step():
     elif op == 1:
         a = fetch()
     elif op == 2:
-        a = (a + fetch()) % 256
+        a = (a + fetch()) & 0xFF
     elif op == 3:
         memory[fetch()] = a
 
@@ -130,7 +159,8 @@ def start():
 - Compare opcodes as numbers, one name against one number in each case.
 - Make a list once with `[0] * SIZE` and change its items. `items = other`
   points a name at a different list, so that list cannot be an ordinary one.
-- `items[i % SIZE]` can never be below 0, so it needs no check.
+- `items[i % SIZE]` and `items[i & 0xFF]` can never be below 0, so they need no
+  check.
 - `x in items` and `items.index(x)` look at every item. For a question you ask
   often, keep a list of 0 and 1 and read `seen[x]`.
 - Keep numbers as numbers. Text is slower to compare and to join.
