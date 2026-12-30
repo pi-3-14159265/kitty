@@ -10,3 +10,16 @@ for i in range(10):
         break
     kitty.say(i)
 ```
+
+### else on a loop
+
+`else` after a `for` or `while` loop runs when the loop ends on its own. It does not run when `break` ends the loop. Use it to say what happens when a search finds nothing:
+
+```python
+for i in range(len(names)):
+    if names[i] == "ada":
+        kitty.say(i)
+        break
+else:
+    kitty.say("not here")
+```

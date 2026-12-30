@@ -471,7 +471,54 @@ def _parse(path):
         tree = ast.parse(source, filename=str(path))
     except SyntaxError as exc:
         raise CompileError(f"{path}:{exc.lineno}: {exc.msg}") from exc
-    return _FoldConversions(tree).visit(tree)
+    return _LoopElse().visit(_FoldConversions(tree).visit(tree))
+
+
+class _LoopElse(ast.NodeTransformer):
+    """for ... else and while ... else, written out. The else part runs when the loop ends without a break.
+
+    With no break in the loop it always runs, so it becomes the statements after the loop. With one, a variable
+    remembers the break, and an if after the loop reads it.
+    """
+
+    def __init__(self):
+        self.count = 0
+
+    def visit_For(self, node):
+        self.generic_visit(node)  # a break in the else of an inner loop belongs to the outer one, so inner loops go first
+        if not node.orelse:
+            return node
+        after, node.orelse = node.orelse, []
+        flag = f".else{self.count + 1}"
+        if not self._mark_breaks(node.body, flag):
+            return [node, *after]
+        self.count += 1
+        test = ast.Compare(left=ast.Name(id=flag, ctx=ast.Load()), ops=[ast.Eq()], comparators=[ast.Constant(value=0)])
+        ending = ast.If(test=test, body=after, orelse=[])
+        return [self._set(flag, 0, node), node, ast.fix_missing_locations(ast.copy_location(ending, node))]
+
+    visit_While = visit_For
+
+    @staticmethod
+    def _set(flag, value, source):
+        stmt = ast.Assign(targets=[ast.Name(id=flag, ctx=ast.Store())], value=ast.Constant(value=value))
+        return ast.fix_missing_locations(ast.copy_location(stmt, source))
+
+    def _mark_breaks(self, stmts, flag):
+        """Set the flag before each break that leaves this loop. True if there is one."""
+        found = False
+        for index in range(len(stmts) - 1, -1, -1):
+            stmt = stmts[index]
+            if isinstance(stmt, ast.Break):
+                stmts.insert(index, self._set(flag, 1, stmt))
+                found = True
+            elif not _loop_stmt(stmt) and not isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                blocks = [getattr(stmt, name, None) for name in ("body", "orelse", "finalbody")]
+                blocks.extend(handler.body for handler in getattr(stmt, "handlers", ()))
+                for block in blocks:
+                    if isinstance(block, list) and self._mark_breaks(block, flag):
+                        found = True
+        return found
 
 
 # What Scratch's cloud keeps: a number, or text that is one, of up to 256 characters.
@@ -1866,7 +1913,7 @@ class Target:
             return True
         if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
             return False
-        if not isinstance(stmt.targets[0], ast.Name):
+        if not isinstance(stmt.targets[0], ast.Name) or stmt.targets[0].id.startswith("."):
             return False
         if stmt.targets[0].id in declared or stmt.targets[0].id in self.symbols:
             return False

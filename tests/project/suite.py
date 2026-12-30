@@ -153,6 +153,52 @@ def climb(top):
     expect("break keeps i", i == 6)
 
 
+def seek(items, wanted):
+    for i in range(len(items)):
+        if items[i] == wanted:
+            break
+    else:
+        return -1
+    return i
+
+
+def loop_else():
+    found = [4, 8]
+    expect("else skipped", seek(found, 8) == 1)
+    expect("else runs", seek(found, 9) == -1)
+    n = 0
+    while n < 3:
+        n += 1
+    else:
+        n += 10
+    expect("while else", n == 13)
+    for item in found:
+        if item == 5:
+            break
+    else:
+        n = 0
+    expect("each else", n == 0)
+    for i in range(0):
+        n = 50
+    else:
+        n += 1
+    expect("empty else", n == 1)
+    # The break in the inner else leaves the outer loop.
+    total = 0
+    for a in range(4):
+        for b in range(3):
+            if a + b == 3:
+                break
+            total += 1
+        else:
+            if a == 0:
+                continue
+            break
+    else:
+        total += 100
+    expect("else break", total == 106)
+
+
 def run_loops():
     global area, polls
     area = "loops"
@@ -234,6 +280,7 @@ def run_loops():
     kitty.wait_until(ready() or kitty.timer() > start + 10)
     expect("wait call", polls == 3)
     climb(6)
+    loop_else()
 
 
 def run_text():
