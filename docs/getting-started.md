@@ -146,7 +146,7 @@ kitty build folder/ --lean --recursion --pause -o game.sb3
 `--recursion` and `--pause` are errors without `--lean`. Without those two flags, `--lean` stops if any custom block waits or calls itself.
 
 The directory list does not search subfolders. It skips `comp.py`,
-`kitty.py`, `kitty_fast.py`, and `decomp.py`.
+`kitty.py`, `kitty_fast.py`, `kitty_syntax.py`, and `decomp.py`.
 
 If there are no eligible Python files, the compiler stops with an error.
 If no stage is provided, Kitty creates a white `backdrop1` stage.

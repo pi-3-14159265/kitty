@@ -23,6 +23,19 @@ class Cat(Animal):
     def nudge(self, dx):
         self.change_x(dx)
 
+    def steps(self, count):
+        for n in range(count):
+            yield n
+
+    def crawl(self):
+        for n in self.steps(4):
+            self.change_x(n)
+
+    async def slide(self, dx, twice=False):
+        self.change_x(dx)
+        if twice:
+            self.change_x(dx)
+
     hit = lambda n: self.hp - n
 
     def wounded(self):

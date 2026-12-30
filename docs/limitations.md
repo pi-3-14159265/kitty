@@ -39,6 +39,10 @@ These are not ordinary Python objects:
 - `int` and `float` give 0 for text that is not a number, instead of an error.
 - `chr` of a number worked out while the project runs knows 9 to 255.
 
+- `None` is the text `None`. See [None](values-and-math.md#none).
+- Generators hand out numbers and text, and keep some of their own limits. See
+  [Generators](generators.md#limits).
+
 ## Files and output
 
 For multiple input scripts or a directory with multiple files, the default
@@ -91,7 +95,8 @@ about each one. See [Turn a Scratch project into Python](decompile.md#what-stays
 
 - Constructor arguments can be numbers, text, or lists.
 - A project can have only one stage.
-- Hat functions cannot accept parameters.
+- Hat functions cannot accept parameters. An `async def` can. See
+  [async and await](messages.md#async-and-await).
 - The first method parameter must be named `self`.
 - Scratch clones share one sprite; Kitty instances are separate project
   targets, not dynamic Scratch clones.
@@ -137,7 +142,11 @@ Additional function limits:
 - `**kwargs` supports at most 4 extra keyword pairs.
 - List and dictionary default values are not supported.
 - Positional-only parameters using `/` are not supported.
-- A block marked `@kitty.block` cannot return a value.
+- A block marked `@kitty.block` cannot return a value. `return` on its own ends
+  it early.
+- A list input that is used only with `len` or `enumerate` is read as text.
+  Loop over it with `for item in items`, or read `items[0]`, somewhere in the
+  function.
 
 ## Range limits
 

@@ -28,6 +28,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 import kitty_fast
+import kitty_syntax
 from kitty import BLOCKS, DECLARATIONS, MATH, MENUS, REQUIRED
 
 
@@ -292,6 +293,9 @@ class Proc:
         self.result_dict = None
         self.span_lists = []
         self.owned = []
+        self.resume = None  # for a function with yield: the custom block that runs it up to its next value
+        self.live = None
+        self.places = None
 
 
 class Frame(dict):
@@ -471,7 +475,18 @@ def _parse(path):
         tree = ast.parse(source, filename=str(path))
     except SyntaxError as exc:
         raise CompileError(f"{path}:{exc.lineno}: {exc.msg}") from exc
-    return _LoopElse().visit(_FoldConversions(tree).visit(tree))
+    with _reported(path):
+        tree = kitty_syntax.Keywords().visit(_FoldConversions(tree).visit(tree))
+    return _LoopElse().visit(tree)
+
+
+@contextlib.contextmanager
+def _reported(path):
+    """Say which file a problem with the syntax is in."""
+    try:
+        yield
+    except kitty_syntax.Problem as exc:
+        raise CompileError(f"{path}:{exc.line}: {exc}") from exc
 
 
 class _LoopElse(ast.NodeTransformer):
@@ -688,7 +703,7 @@ def _script_paths(scripts):
         if not path.exists():
             raise CompileError(f"not found: {path}")
         if path.is_dir():
-            found = sorted(file for file in path.glob("*.py") if file.name not in {"comp.py", "kitty.py", "decomp.py", "kitty_fast.py"})
+            found = sorted(file for file in path.glob("*.py") if file.name not in {"comp.py", "kitty.py", "decomp.py", "kitty_fast.py", "kitty_syntax.py"})
             if not found:
                 raise CompileError(f"no Python scripts in {path}")
             paths.extend(found)
@@ -736,6 +751,18 @@ def _compile_file(path, project, body=None):
     return targets
 
 
+def _connect_generators(parsed):
+    """Loops over a generator become steps. A method with yield can be used from the classes of other files."""
+    methods, family = {}, set()
+    for path, tree in parsed:
+        with _reported(path):
+            methods.update(kitty_syntax.generator_methods(tree))
+            family |= kitty_syntax.class_family(tree)
+    for path, tree in parsed:
+        with _reported(path):
+            kitty_syntax.connect(tree, methods, family)
+
+
 def _load_program(paths, warnings=None):
     parsed = []
     class_nodes = {}
@@ -748,6 +775,7 @@ def _load_program(paths, warnings=None):
                     other = class_nodes[stmt.name][1]
                     raise CompileError(f"{path}:{stmt.lineno}: class {stmt.name} is already defined in {other}")
                 class_nodes[stmt.name] = (stmt, path)
+    _connect_generators(parsed)
     classes = {}
     for name, (node, path) in class_nodes.items():
         kind = _sprite_kind(name, class_nodes)
@@ -1339,6 +1367,7 @@ class Target:
         self._plan_fn = None
         self._stop_returns = False
         self.constant_lists = {}
+        self.messages = {}  # async functions, by name
 
     def prepare_sprite(self, inst):
         cls = inst.blueprint
@@ -2747,6 +2776,10 @@ class Target:
         for stmt in rest:
             if isinstance(stmt, ast.FunctionDef) and _is_ignored_function(stmt):
                 self.ignored_names.add(stmt.name)
+            elif getattr(stmt, "kitty_async", None):
+                if stmt.name in self.messages:
+                    self._error(stmt, f"{stmt.name} is already defined")
+                self.messages[stmt.name] = stmt
             elif isinstance(stmt, ast.FunctionDef) and self._function_kind(stmt)[0] == "block":
                 procs.append(self._register_proc(stmt, defer_results=True))
         for proc in procs:
@@ -2785,6 +2818,8 @@ class Target:
                 self._error(fn, "event scripts cannot take parameters")
         elif fn.args.args or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg:
             self._error(fn, "event scripts cannot take parameters")
+        if getattr(fn, "kitty_async", None):
+            info = {"message": self._message_name(fn, self.instance_name)}
         hat = self._make_hat(kind, info, fn)
         heads = []
         if kind == "green_flag" and self.init_runtime and not self.prepended_init:
@@ -2807,6 +2842,13 @@ class Target:
     def _function_kind(self, fn):
         if _is_ignored_function(fn):
             return "ignored", {}
+        if hasattr(fn, "kitty_yields"):
+            # Calling it gives the number of a new generator. One that waits lets the other scripts run meanwhile.
+            waits = any(
+                hasattr(node, "kitty_wait") or self._call_pauses(node)
+                for node in kitty_syntax.own_nodes(fn.body) if isinstance(node, ast.Call)
+            )
+            return "block", {"returns": "number", "warp": not waits}
         if not fn.decorator_list:
             if _contains_return(fn.body):
                 kind = "boolean" if _returns_boolean(fn) else "number"
@@ -2850,7 +2892,11 @@ class Target:
                 self._error(dec, "when_timer needs a number")
             return "timer", {"value": args[0]}
         if name == "block":
-            return "block", {"warp": bool(kwargs.get("warp", True))}
+            info = {"warp": bool(kwargs.get("warp", True))}
+            returns = [node for node in kitty_syntax.own_nodes(fn.body) if isinstance(node, ast.Return)]
+            if returns and all(hasattr(node, "kitty_bare") for node in returns):
+                info["returns"] = "number"  # return on its own leaves the block early
+            return "block", info
         if name in {"number", "boolean"}:
             return "block", {"warp": bool(kwargs.get("warp", True)), "returns": name}
         self._error(fn, f"unknown decorator {name}")
@@ -2966,6 +3012,8 @@ class Target:
             self._finish_results(proc)
         for param in user_params:
             param.carries = _carried_kind(fn, param.name) if param.alias is None else None
+        if hasattr(fn, "kitty_yields"):
+            self._open_generator(proc, fn)
         return proc
 
     def _gather_lambdas(self, stmts, found):
@@ -3265,6 +3313,11 @@ class Target:
                 self._fn_by_id[id(callee)] = callee
             elif self._call_pauses(node):
                 pauses.add(id(owner))
+        for name in getattr(node, "kitty_gens", ()):
+            proc = self.procedures.get(name)
+            if proc is not None and proc.fn is not None:
+                calls.add(id(proc.fn))
+                self._fn_by_id[id(proc.fn)] = proc.fn
         for child in ast.iter_child_nodes(node):
             self._scan_node(child, owner, calls, pauses)
 
@@ -3325,6 +3378,8 @@ class Target:
         name = self._block_name(call.func)
         if name in _YIELDS:
             return True
+        if self._async_fn(call) is not None:
+            return hasattr(call, "kitty_wait")
         if not isinstance(call.func, ast.Attribute):
             return False
         subject = self._attr_owner(call.func.value)
@@ -3408,9 +3463,12 @@ class Target:
             elif isinstance(value, Map) and value.ident is None:
                 heads.extend([self._raw_clear(value.keys), self._raw_clear(value.values)])
         if early is None or not kitty_fast.always_returns(stmts):
-            for var in self.current_proc.frame_result_vars:
-                heads.append(self._store_value(var, Value("lit", 0), node))
+            heads.extend(self._no_answer(self.current_proc, node))
         return heads
+
+    def _no_answer(self, proc, node):
+        """A function that ends without a return gives None."""
+        return [self._store_value(var, Value("lit", kitty_syntax.NOTHING), node) for var in proc.frame_result_vars]
 
     def _lean_epilogue(self, proc, node):
         heads = []
@@ -3429,7 +3487,7 @@ class Target:
     def _compile_proc(self, fn, proc):
         if self.project.lean:
             self._prepare_lean()
-            if self._lean_choice(fn) == "lean":
+            if self._lean_choice(fn) == "lean" and proc.resume is None:
                 self._compile_lean_proc(fn, proc)
                 return
         saved = (self.frame_arg, self.scope_args, self.frame_lists, self.span_lists, self.current_proc, self.frame_depth)
@@ -3446,16 +3504,20 @@ class Target:
         proc.frame_lists = self.frame_lists
         proc.span_lists = self.span_lists
         try:
-            self._compile_framed_proc(fn, proc)
+            (self._compile_framed_proc if proc.resume is None else self._compile_generator)(fn, proc)
         finally:
             self.frame_arg, self.scope_args, self.frame_lists, self.span_lists, self.current_proc, self.frame_depth = saved
+
+    def _open_frames(self, proc, fn):
+        """The lists that hand out a number for each call. It is the call's place in the lists of its variables."""
+        proc.free_list = self._bind_list(None, f".free {proc.label}", [], False, False, fn, keep_local=True)
+        proc.next_var = self._bind_var(None, f".next {proc.label}", 0, False, False, fn, keep_local=True)
+        proc.ticket = self._bind_var(None, f".ticket {proc.label}", 0, False, False, fn, keep_local=True)
 
     def _compile_framed_proc(self, fn, proc):
         held = self.frame_arg
         self.frame_arg = None
-        proc.free_list = self._bind_list(None, f".free {proc.label}", [], False, False, fn, keep_local=True)
-        proc.next_var = self._bind_var(None, f".next {proc.label}", 0, False, False, fn, keep_local=True)
-        proc.ticket = self._bind_var(None, f".ticket {proc.label}", 0, False, False, fn, keep_local=True)
+        self._open_frames(proc, fn)
         proc.frame_result_vars = []
         for index, result in enumerate(proc.results):
             lst = self._bind_list(None, f".cells {result.name}", [], False, False, fn, keep_local=True)
@@ -3491,6 +3553,8 @@ class Target:
             self.scope.append(frame)
             try:
                 self._compile_nested(lowered, proc.name, fn)
+                if proc.returns and not kitty_fast.always_returns(fn.body):
+                    inits.extend(self._no_answer(proc, fn))
                 body = inits + self._compile_stmts(lowered) + self._epilogue(proc, fn)
             finally:
                 self.scope.pop()
@@ -3503,6 +3567,274 @@ class Target:
         proc.impl = impl
         self._define_stack(impl, body, fn)
         self._define_entry(proc, fn)
+
+    # -- functions with yield
+    #
+    # Calling one makes a generator and runs none of its code. It is a number, and .live holds it at the place that its
+    # variables have in their lists. "count next" runs it from where it stopped up to its next yield, and leaves the
+    # value in .value and 1 in .more. When it ends, .more is 0 and its place is free for another.
+
+    def _open_generator(self, proc, fn):
+        self._open_frames(proc, fn)
+        proc.live = self._bind_list(None, f".live {proc.label}", [], False, False, fn, keep_local=True)
+        proc.places = self._bind_list(None, f".at {proc.label}", [], False, False, fn, keep_local=True)
+        frame = Arg(".frame0", "frame0", False)
+        proc.resume = Proc(f"{proc.name} .next", [frame], proc.warp, self._proccode(f"{proc.label} next", [frame]))
+        values = [kitty_syntax.value_name(index) for index in range(fn.kitty_width)]
+        for name in [".more", ".made", ".place", *values]:
+            if name not in self.symbols:
+                self.symbols[name] = self._bind_var(None, name, 0, False, False, fn, keep_local=True)
+
+    def _compile_generator(self, fn, proc):
+        held = self.frame_arg
+        self.frame_lists.extend([proc.live, proc.places])
+        proc.frame_result_vars = []
+        if self.project.lean and id(fn) not in self._pausing:
+            self.frame_arg = None
+            place = self._bind_var(None, f".at {proc.label}", 0, False, False, fn, keep_local=True)
+            self.frame_arg = held
+        else:
+            place = Var(f".at {proc.label}", "", "0", False)  # another script can run it while this one waits
+            place.frame = (proc.places, held)
+        lowered = self._lower_control([_Pieces(self, fn).statement()])
+        previous = (self.return_proc, self.needs_done, self.done_name)
+        self.return_proc, self.needs_done, self.done_name = None, False, None
+        try:
+            frame, inits = self._prepare_locals([*fn.kitty_start, *lowered], proc.name, proc.user_params, fn)
+            frame[".at"] = place
+            self.scope.append(frame)
+            try:
+                self._compile_nested(lowered, proc.name, fn)
+                body = self._compile_stmts(lowered)
+                if place.frame is None:
+                    body.insert(0, self._store_value(place, self._item_value(proc.places, Value("arg", held), fn), fn))
+                body.extend(self._end_generator(fn, proc, frame))
+                inits.extend(self._store_value(frame[name], Value("lit", 0), fn) for name, _gens, _slot in fn.kitty_inner if name in frame)
+                inits.extend(self._compile_stmts(fn.kitty_start))
+            finally:
+                self.scope.pop()
+        finally:
+            self.return_proc, self.needs_done, self.done_name = previous
+        self._define_stack(proc.resume, body, fn)
+        made = self.symbols[".made"]
+        inits.extend([
+            self._change_var(made, Value("lit", 1), fn),
+            self._replace_item(proc.live, Value("arg", held), Value("var", made), fn),
+            self._replace_item(proc.places, Value("arg", held), Value("lit", 1), fn),
+            self._store_value(proc.results[0], Value("var", made), fn),
+        ])
+        params = [*proc.params, held]
+        proc.impl = Proc(f"{proc.name} .start", params, proc.warp, self._proccode(f"{proc.label} start", params))
+        self._define_stack(proc.impl, inits, fn)
+        self._define_entry(proc, fn)
+
+    def _end_generator(self, fn, proc, frame):
+        """What runs once, when a generator has no more values or nothing can ask it for them."""
+        heads = []
+        for name, gens, slot in fn.kitty_inner:
+            if name not in frame:
+                continue
+            value = Value("var", frame[name])
+            drop = self._drop_generator(value, gens, slot, fn)
+            if slot:
+                drop = [self._if_else(self._binary("operator_gt", "text", "OPERAND1", value, "OPERAND2", Value("lit", 0), True, fn), drop, [], fn)]
+            heads.extend(drop)
+        for owner in proc.owned:
+            heads.extend(self._release_ref(owner, fn))
+        place = Value("arg", self.frame_arg)
+        return [
+            *heads,
+            *self._no_more(fn.kitty_width, fn),
+            self._replace_item(proc.live, place, Value("lit", ""), fn),
+            self._add_item(proc.free_list, place, fn),
+        ]
+
+    def _no_more(self, width, node):
+        nothing = Value("lit", kitty_syntax.NOTHING)
+        values = [self._store_value(self.symbols[kitty_syntax.value_name(index)], nothing, node) for index in range(width)]
+        return [self._store_value(self.symbols[".more"], Value("lit", 0), node), *values]
+
+    def _with_generator(self, value, names, node, run, missing=()):
+        """Find the generator that a number stands for, then run blocks with its function and its place."""
+        procs = []
+        for name in names:
+            proc = self.procedures.get(name)
+            if not isinstance(proc, Proc) or proc.resume is None:
+                self._error(node, f"{name} is not a generator in this sprite")
+            procs.append(proc)
+        heads = []
+        if len(procs) > 1 or value.kind == "block":
+            kept = self._hidden_var(node)
+            heads.append(self._store_value(kept, value, node))
+            value = Value("var", kept)
+        place = self.symbols[".place"]
+        if len(procs) > 1:
+            heads.extend(missing)
+        for proc in procs:
+            heads.append(self._store_value(place, self._raw_item_number(proc.live, value, node), node))
+            found = self._binary("operator_gt", "text", "OPERAND1", Value("var", place), "OPERAND2", Value("lit", 0), True, node)
+            heads.append(self._if_else(found, run(proc, Value("var", place)), list(missing) if len(procs) == 1 else [], node))
+        return heads
+
+    def _step_generator(self, value, names, slot, width, node):
+        """Run a generator up to its next value."""
+        if slot:
+            return [self._call_block(self.procedures[names[0]].resume, [value], node)]
+        return self._with_generator(
+            value, names, node, lambda proc, place: [self._call_block(proc.resume, [place], node)], self._no_more(width, node))
+
+    def _drop_generator(self, value, names, slot, node):
+        """End a generator that nothing will ask again."""
+        def end(proc, place):
+            return [self._replace_item(proc.places, place, Value("lit", 0), node), self._call_block(proc.resume, [place], node)]
+
+        return end(self.procedures[names[0]], value) if slot else self._with_generator(value, names, node, end)
+
+    def _own_statement(self, call):
+        """The calls whose names start with a dot, which only Kitty writes."""
+        name = call.func.id
+        names, slot = getattr(call, "kitty_gens", ()), getattr(call, "kitty_slot", False)
+        if name == ".forget":
+            return self._forget(call.args[0], call)
+        if name == ".halt":
+            stop = self._new_block("control_stop")
+            self.blocks[stop]["fields"]["STOP_OPTION"] = ["this script", None]
+            return [stop]
+        if name == ".goto":
+            return [self._store_value(self._lookup(".at"), Value("lit", call.args[0].value), call)]
+        if name == ".yield":
+            values = [self._compile_expr(arg) for arg in call.args[1:]]
+            for value in values:
+                if value.kind not in {"lit", "var", "arg", "block"}:
+                    self._error(call, "yield numbers and text, not a list")
+            stores = [
+                self._store_value(self.symbols[kitty_syntax.value_name(index)], value, call) for index, value in enumerate(values)
+            ]
+            place = Value("arg", self.current_proc.frame_arg)
+            return [
+                *stores,
+                self._store_value(self.symbols[".more"], Value("lit", 1), call),
+                self._replace_item(self.current_proc.places, place, Value("lit", call.args[0].value), call),
+            ]
+        if name == ".drop" and isinstance(call.args[0], ast.Name) and self._lookup(call.args[0].id) is None:
+            self._bind_var(call.args[0].id, call.args[0].id, 0, False, False, call)
+        value = self._compile_expr(call.args[0])
+        if name == ".drop":
+            return self._drop_generator(value, names, slot, call)
+        return self._step_generator(value, names, slot, max(self.procedures[item].fn.kitty_width for item in names), call)
+
+    def _own_value(self, call):
+        name = call.func.id
+        if name == ".kwkey":
+            return self._kw_key_at(self.current_proc.kw if self.current_proc else None, call)
+        if name == ".arg":
+            name, index, condition = (arg.value for arg in call.args[:3])
+            message = f"{self.instance_name}.{name}" if self.instance_name is not None else name
+            return Value("var", self._message_input(message, index, call.args[3] if call.args[3:] else None, call), condition)
+        if name == ".slot":
+            made = call.args[0]
+            proc = self._proc_from_call(made)
+            self._hoist([self._call_block(proc, self._bind_proc_args(proc, made), made)])
+            place = Value("var", proc.ticket)
+            return place if self._can_wait(call) else self._copied(place, call)
+        self._error(call, "unknown Scratch value")
+
+    def _next_value(self, call):
+        """next(g) and next(g, 0)."""
+        value = self._compile_expr(call.args[0])
+        default = self._compile_expr(call.args[1]) if len(call.args) == 2 else None
+        if default is not None and default.kind != "lit":
+            default = self._copied(default, call)
+        self._hoist(self._step_generator(value, call.kitty_gens, call.kitty_direct, call.kitty_width, call))
+        values = [self.symbols[kitty_syntax.value_name(index)] for index in range(call.kitty_width)]
+        if default is not None:
+            ended = self._binary("operator_equals", "text", "OPERAND1", Value("var", self.symbols[".more"]), "OPERAND2", Value("lit", 0), True, call)
+            self._hoist([self._if_else(ended, [self._store_value(values[0], default, call)], [], call)])
+        if call.kitty_direct:
+            # next(count(3)): nothing can ask this generator again.
+            values = [self._copied(Value("var", var), call).data for var in values]
+            going = self._binary("operator_equals", "text", "OPERAND1", Value("var", self.symbols[".more"]), "OPERAND2", Value("lit", 1), True, call)
+            self._hoist([self._if_else(going, self._drop_generator(value, call.kitty_gens, True, call), [], call)])
+        return values
+
+    def _next_answer(self, call):
+        values = self._next_value(call)
+        if len(values) == 1:
+            answer = Value("var", values[0])
+            return answer if self._can_wait(call) else self._copied(answer, call)
+        lst = self._hidden_list(call, frozen=True)
+        self._hoist([self._delete_all_items(lst), *(self._add_item(lst, Value("var", var), call) for var in values)])
+        return Value("list", lst)
+
+    def _forget(self, node, source):
+        """del name. A list lets go of its items. A variable becomes empty."""
+        symbol = self._receiver_symbol(node)
+        if isinstance(symbol, (Lst, Map)):
+            if symbol.ident is not None:
+                return self._release_ref(symbol, source)
+            parts = [symbol] if isinstance(symbol, Lst) else [symbol.keys, symbol.values]
+            return [self._delete_all_items(part, source) for part in parts]
+        if isinstance(symbol, Var):
+            return [self._store_value(symbol, Value("lit", ""), source)]
+        if isinstance(symbol, Arg):
+            return []
+        self._error(source, "del takes a variable, an item of a list as in del items[0], or a key of a dictionary")
+
+    # -- async functions
+
+    def _async_fn(self, call):
+        """The async function that a call starts, or None."""
+        func, fn = call.func, None
+        if isinstance(func, ast.Name) and self._lookup(func.id) is None:
+            fn = self.messages.get(func.id)
+        elif isinstance(func, ast.Attribute):
+            owner = self._attr_owner(func.value)
+            inst = self.project.instances.get(self.instance_name if owner == "self" else owner)
+            fn = inst.blueprint.methods.get(func.attr) if inst is not None else None
+        return fn if getattr(fn, "kitty_async", None) else None
+
+    @staticmethod
+    def _message_name(fn, sprite):
+        """async def jump() waits for jump. In a sprite class it waits for cat.jump, so cat.jump() starts no other sprite."""
+        return f"{sprite}.{fn.kitty_async}" if sprite is not None else fn.kitty_async
+
+    def _message_input(self, message, index, default, node):
+        """The variable that carries one input. It starts at the default, for a broadcast that sends no inputs."""
+        start = "" if default is None else _constant(default)
+        if not isinstance(start, (int, float, str)):
+            start = ""
+        return self._shared_arg_var(f"{message}.{index}", node, int(start) if isinstance(start, bool) else start)
+
+    def _send_message(self, fn, call):
+        """jump(3) sends the message that starts async def jump(height). await waits until it is done."""
+        params = fn.kitty_params
+        sprite = self.instance_name
+        if isinstance(call.func, ast.Attribute) and self._attr_owner(call.func.value) != "self":
+            sprite = call.func.value.id
+        message = self._message_name(fn, sprite)
+        if any(isinstance(arg, ast.Starred) for arg in call.args) or any(item.arg is None for item in call.keywords):
+            self._error(call, "pass each value by name")
+        if len(call.args) > len(params):
+            self._error(call, f"{fn.name} takes {len(params)} values")
+        given = dict(zip((name for name, _default, _condition in params), call.args))
+        for item in call.keywords:
+            if item.arg in given or item.arg not in {name for name, _default, _condition in params}:
+                self._error(item, f"{fn.name} has no input {item.arg}, or it was given twice")
+            given[item.arg] = item.value
+        heads = []
+        for index, (name, default, condition) in enumerate(params):
+            node = given.get(name, default)
+            if node is None:
+                self._error(call, f"missing {name}")
+            value = self._compile_expr(node)
+            if value.kind not in {"lit", "var", "arg", "block"}:
+                self._error(node, "an async function takes numbers, text, and conditions. A list cannot be sent")
+            var = self._message_input(message, index, default, call)
+            heads.extend(self._store_boolean(var, value, node) if condition else [self._store_value(var, value, node)])
+        block = self._new_block("event_broadcastandwait" if getattr(call, "kitty_wait", False) else "event_broadcast")
+        name, bid = self._broadcast(message)
+        self.blocks[block]["inputs"]["BROADCAST_INPUT"] = [1, [11, name, bid]]
+        return [*heads, block]
 
     def _define_stack(self, proc, heads, node):
         define = self._new_block("procedures_definition")
@@ -3717,7 +4049,7 @@ class Target:
             together = isinstance(stmt, ast.Assign)
         elif isinstance(stmt, ast.AugAssign):
             parts = [stmt.target, stmt.value]
-        elif isinstance(stmt, (ast.Expr, ast.Return)):
+        elif isinstance(stmt, (ast.Expr, ast.Return, _Keep)):
             parts = [stmt.value]
         elif isinstance(stmt, (ast.If, ast.While)):
             parts = [stmt.test]
@@ -3735,6 +4067,8 @@ class Target:
             first = len(order)
             if isinstance(node, (ast.List, ast.Set, ast.Dict, ast.ListComp, ast.SetComp)):
                 together = False
+            if isinstance(node, ast.comprehension) and hasattr(node, "kitty_gens"):
+                calls.append((first, node))
             for child in ast.iter_child_nodes(node):
                 if isinstance(node, ast.Compare) and any(
                     child is other and _constant_choices(op, other) for op, other in zip(node.ops, node.comparators)
@@ -3770,8 +4104,12 @@ class Target:
 
     def _changed_by(self, call):
         """The variables that this call can give a new value, itself or through the functions it calls."""
-        proc = self._proc_from_call(call)
-        changed, seen, waiting = set(), set(), [call.func if proc is None or proc.fn is None else proc.fn]
+        changed, seen = set(), set()
+        if hasattr(call, "kitty_gens"):
+            waiting = [self.procedures[name].fn for name in call.kitty_gens if name in self.procedures]
+        else:
+            proc = self._proc_from_call(call)
+            waiting = [call.func if proc is None or proc.fn is None else proc.fn]
         while waiting:
             fn = waiting.pop()
             if id(fn) in seen:
@@ -3789,6 +4127,8 @@ class Target:
 
     def _changes_things(self, call):
         """This value runs blocks that can change variables and lists."""
+        if hasattr(call, "kitty_gens"):
+            return True
         if isinstance(call.func, ast.Lambda) or _is_super_call(call):
             return True
         if isinstance(call.func, ast.Attribute) and call.func.attr == "pop":
@@ -3808,6 +4148,8 @@ class Target:
             return []
         if isinstance(stmt, ast.Return):
             return self._compile_return(stmt)
+        if isinstance(stmt, _Keep):
+            return self._keep_answer(stmt)
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
             return []
         if isinstance(stmt, ast.Expr):
@@ -3851,6 +4193,15 @@ class Target:
         self._error(stmt, "this Python statement has no Scratch block")
 
     def _compile_return(self, stmt):
+        heads = [] if hasattr(stmt, "kitty_kept") else self._keep_answer(stmt)
+        if self.needs_done:
+            done = self._lookup(self.done_name)
+            if not isinstance(done, Var):
+                self._error(stmt, "return could not leave its loop")
+            heads.append(self._store_value(done, Value("lit", 1), stmt))
+        return heads
+
+    def _keep_answer(self, stmt):
         proc = self.return_proc
         if proc is None or not proc.returns:
             self._error(stmt, "return belongs in a @kitty.number or @kitty.boolean function")
@@ -3884,11 +4235,6 @@ class Target:
                         *self._copy_list(mapping.keys, proc.result_dict.keys, stmt),
                         *self._copy_list(mapping.values, proc.result_dict.values, stmt),
                     ]
-            if self.needs_done:
-                done = self._lookup(self.done_name)
-                if not isinstance(done, Var):
-                    self._error(stmt, "return could not leave its loop")
-                heads.append(self._store_value(done, Value("lit", 1), stmt))
             return heads
         holders = proc.frame_result_vars or [proc.result]
         if len(values) != len(holders):
@@ -3899,11 +4245,6 @@ class Target:
                 heads.extend(self._store_boolean(holder, value, stmt))
             else:
                 heads.append(self._store_value(holder, value, stmt))
-        if self.needs_done:
-            done = self._lookup(self.done_name)
-            if not isinstance(done, Var):
-                self._error(stmt, "return could not leave its loop")
-            heads.append(self._store_value(done, Value("lit", 1), stmt))
         return heads
 
     def _return_values(self, stmt):
@@ -3930,7 +4271,7 @@ class Target:
         if value.kind == "lit" and isinstance(value.data, bool):
             number = 1 if value.data else 0
             return [self._store_value(var, Value("lit", number), node)]
-        if value.kind == "var" and value.boolean:
+        if (value.kind == "var" and value.boolean) or (value.kind == "lit" and value.data == kitty_syntax.NOTHING):
             return [self._store_value(var, value, node)]
         if not value.boolean and not (value.kind == "arg" and value.data.boolean):
             self._error(node, "Scratch needs a boolean block here, such as a comparison or touching")
@@ -4110,27 +4451,28 @@ class Target:
         going_down = self._mark(ast.BoolOp(op=ast.And(), values=[negative, self._compare_name(name, ast.Gt(), self._name(stop_name, source), source)]), source)
         return self._mark(ast.BoolOp(op=ast.Or(), values=[going_up, going_down]), source)
 
+    def _local_kind(self, name):
+        """ "list" or "dict" for an input or a name made in this function. Neither has its list yet."""
+        proc = self.return_proc
+        if proc is None or not isinstance(getattr(proc, "fn", None), ast.FunctionDef):
+            return None
+        for param in proc.user_params:
+            if param.name == name:
+                return getattr(param, "carries", None)
+        kind = self._bindings(proc.fn.body, proc.fn)[0].get(name)
+        return {"tuple": "list", "set": "list", "list": "list", "dict": "dict"}.get(kind)
+
     def _rewrite_each(self, stmt):
-        symbol = self._iter_symbol(stmt.iter)
-        if isinstance(symbol, Map):
-            container = f".keys.{self._iter_name(stmt.iter)}"
-        elif isinstance(symbol, Lst):
-            container = self._iter_name(stmt.iter)
-        else:
-            self._error(stmt, "for walks range(...), a list, or a dictionary")
-        if container is None:
+        container = self._iter_name(stmt.iter)
+        kind = self._local_kind(container) if isinstance(stmt.iter, ast.Name) else None
+        if kind is None and not isinstance(self._iter_symbol(stmt.iter), (Lst, Map)):
             self._error(stmt, "for walks range(...), a list, or a dictionary")
         index = self._fresh_ident("index")
         limit = self._fresh_ident("limit")
         name = stmt.target.id
         body = self._lower_stmt_list(stmt.body)
         if name != "_":
-            item = self._assign_name(
-                name,
-                self._mark(ast.Subscript(value=self._name(container, stmt), slice=self._name(index, stmt), ctx=ast.Load()), stmt),
-                stmt,
-            )
-            body = [item] + body
+            body = [self._assign_name(name, self._at(self._name(container, stmt), index, stmt), stmt)] + body
         bump = self._aug_by(index, self._mark(ast.Constant(value=1), stmt), stmt)
         if _contains_return(stmt.body):
             bump = self._guard_done([bump], stmt)
@@ -4229,6 +4571,14 @@ class Target:
     def _compile_stack(self, expr):
         if not isinstance(expr, ast.Call):
             self._error(expr, "a script statement must be a kitty block or a custom block")
+        if isinstance(expr.func, ast.Name) and expr.func.id.startswith("."):
+            return self._own_statement(expr)
+        if hasattr(expr, "kitty_gens"):
+            self._next_value(expr)
+            return []
+        started = self._async_fn(expr)
+        if started is not None:
+            return self._send_message(started, expr)
         if isinstance(expr.func, ast.Name) and expr.func.id in self.ignored_names:
             self._error(expr, f"ignored function {expr.func.id} cannot be called from compiled Scratch code")
         if (
@@ -4243,6 +4593,8 @@ class Target:
         collected = self._collection_statement(expr)
         if collected is not None:
             return collected
+        if hasattr(expr, "kitty_del"):
+            self._error(expr, "del takes an item of a list, as in del items[0], or a key of a dictionary")
         if _is_super_call(expr):
             if expr.func.attr == "__init__":
                 self._error(expr, "super().__init__ belongs in __init__")
@@ -4610,6 +4962,8 @@ class Target:
         if not isinstance(symbol, Var):
             self._error(stmt, f"{py_name} is not a variable")
         value = self._compile_expr(stmt.value)
+        if value.boolean and _plain_call(stmt.value, ".arg"):
+            symbol.boolean = True  # the True or False that an async function was sent
         return self._store_value(symbol, value, stmt.value)
 
     def _compile_aug(self, stmt):
@@ -4764,8 +5118,14 @@ class Target:
             and call.func.value.id == "self"
         ):
             self._error(call, f"ignored function {call.func.attr} cannot be called from compiled Scratch code")
-        if isinstance(call.func, ast.Name) and call.func.id == ".kwkey":
-            return self._kw_key_at(self.current_proc.kw if self.current_proc else None, call)
+        if isinstance(call.func, ast.Name) and call.func.id.startswith("."):
+            return self._own_value(call)
+        if hasattr(call, "kitty_gens"):
+            return self._next_answer(call)
+        if _plain_call(call, "next") and self._lookup("next") is None:
+            self._error(call, "next takes a generator, which comes from a function with yield in this sprite")
+        if self._async_fn(call) is not None:
+            self._error(call, "an async function does not give back a value. Put the answer in a variable")
         if isinstance(call.func, ast.Lambda):
             proc = self._register_lambda(None, call.func)
             self._refine_lambda_kinds([proc])
@@ -5068,6 +5428,8 @@ class Target:
         if name == "pop":
             if len(call.args) > 1:
                 self._error(call, "pop takes no index, or one index")
+            if hasattr(call, "kitty_del") and isinstance(call.args[0], ast.Slice):
+                return self._delete_slice(lst, call.args[0], call)
             index = Value("lit", "last") if not call.args else self._python_to_scratch_index(self._compile_expr(call.args[0]), self._length_of(lst), call)
             return [self._delete_at(lst, index, call)]
         self._error(call, "a list has append, extend, insert, remove, pop, clear, and index")
@@ -5315,7 +5677,20 @@ class Target:
                 self.frame_arg = saved
         return Value("list", self.constant_lists[key])
 
+    def _identity(self, value):
+        """The number that stands for a list or dictionary. No two have the same one."""
+        if value.kind not in {"list", "dict"}:
+            return value
+        if value.data.ident is not None:
+            return Value("var", value.data.ident)
+        return Value("lit", value.data.lid if value.kind == "list" else value.data.keys.lid)
+
     def _one_compare(self, op, left, right, node):
+        if isinstance(op, (kitty_syntax.Same, kitty_syntax.NotSame)) and {left.kind, right.kind} & {"list", "dict"}:
+            nothing = [value.kind == "lit" and value.data == kitty_syntax.NOTHING for value in (left, right)]
+            left, right = self._identity(left), self._identity(right)
+            # A parameter that was given None instead of a list holds 0.
+            left, right = (Value("lit", 0) if empty else value for empty, value in zip(nothing, (left, right)))
         if isinstance(op, (ast.In, ast.NotIn)):
             contained = self._contains_values(right, left, node)
             if isinstance(op, ast.NotIn):
@@ -5366,6 +5741,8 @@ class Target:
                     self._error(node, "kwargs takes one key")
                 return self._kw_item(symbol, exprs[0], node)
         container = self._compile_expr(base)
+        if container.kind == "dict" and hasattr(node, "kitty_position"):
+            container = Value("list", container.data.keys)
         if container.kind == "dict":
             if len(exprs) != 1:
                 self._error(node, "a dictionary takes one key")
@@ -5620,6 +5997,8 @@ class Target:
 
     def _passed_ref(self, param, value, node):
         carries = getattr(param, "carries", None)
+        if carries in {"list", "dict"} and value.kind == "lit" and value.data == kitty_syntax.NOTHING:
+            return Value("lit", 0)
         if carries == "list":
             if value.kind != "list" or value.data.ident is None:
                 self._error(node, f"pass a list to {param.name}")
@@ -5671,7 +6050,7 @@ class Target:
             if param.name in bound:
                 values.append(self._passed_ref(param, bound[param.name], call))
             elif param.default is not NO_DEFAULT:
-                values.append(Value("lit", param.default, isinstance(param.default, bool)))
+                values.append(self._passed_ref(param, Value("lit", param.default, isinstance(param.default, bool)), call))
             elif param.boolean:
                 values.append(Value("lit", False, True))
             else:
@@ -6053,6 +6432,8 @@ class Target:
         if fn is not None:
             if self._function_kind(fn)[0] != "block":
                 self._error(expr, f"{method} is an event script on {sprite_name}")
+            if hasattr(fn, "kitty_yields"):
+                self._error(expr, f"{method} is a generator. Use it on its own sprite, not on {sprite_name}")
             params = []
             for index, (arg, default) in enumerate(_method_params(fn, inst.blueprint.path)):
                 if _is_bool_arg(arg, default):
@@ -6095,11 +6476,11 @@ class Target:
         heads.append(broadcast)
         return heads
 
-    def _shared_arg_var(self, name, node):
+    def _shared_arg_var(self, name, node, start=""):
         found = self._find_var(name)
         if found is not None:
             return found
-        return self._bind_var(None, name, "", True, False, node)
+        return self._bind_var(None, name, start, True, False, node)
 
     def _compile_remote_reporter(self, sprite_name, call):
         method = call.func.attr
@@ -6449,7 +6830,8 @@ class Target:
         block["y"] = self.y
         self.y += 120
 
-    def _prepare_locals(self, stmts, qual, params, owner):
+    def _bindings(self, stmts, owner):
+        """What each name set in these statements holds, and the names marked global and nonlocal."""
         list_names = {}
         for existing_name, existing in self.symbols.items():
             if isinstance(existing, Map):
@@ -6457,7 +6839,10 @@ class Target:
             elif isinstance(existing, Lst):
                 list_names[existing_name] = "list"
         payload = self._call_payload(owner, set()) if isinstance(owner, ast.FunctionDef) else None
-        assigned, explicit, nonlocals = _scan_bindings(stmts, list_names, payload)
+        return _scan_bindings(stmts, list_names, payload)
+
+    def _prepare_locals(self, stmts, qual, params, owner):
+        assigned, explicit, nonlocals = self._bindings(stmts, owner)
         frame = Frame({param.name: param for param in params})
         frame.reads = _count_reads(stmts)
         inits = []
@@ -6579,11 +6964,13 @@ class Target:
                 self._error(stmt, "continue is outside a loop")
             _br, co = loops[-1]
             return [self._assign_name(co, self._const(1, stmt), stmt)], [co]
+        if _leaves_function(stmt):
+            return self._lower_leave(stmt, loops, tries)
         if isinstance(stmt, ast.Raise):
             return self._lower_raise(stmt, loops, tries)
         if isinstance(stmt, ast.Try):
             return self._lower_try(stmt, loops, tries)
-        if self._must_expand(stmt):
+        if self._must_expand(stmt, tries):
             return self._expand_loop(stmt, loops, tries)
         if isinstance(stmt, ast.If):
             body, bflags = self._lower_flow(stmt.body, loops, tries)
@@ -6605,10 +6992,15 @@ class Target:
             return [self._mark(ast.With(items=stmt.items, body=body), stmt)], flags
         return [stmt], []
 
-    def _must_expand(self, stmt):
+    @staticmethod
+    def _stopped_from_inside(stmt, tries):
+        """A raise in this loop, or a return that has a finally to run first, ends the loop through its flags."""
+        return _direct_raise(stmt.body) or (any(item.final for item in tries) and _contains_leave(stmt.body))
+
+    def _must_expand(self, stmt, tries=()):
         if not _loop_stmt(stmt):
             return False
-        if _direct_break(stmt.body) or _direct_raise(stmt.body):
+        if _direct_break(stmt.body) or self._stopped_from_inside(stmt, tries):
             return True
         return (
             isinstance(stmt, ast.For)
@@ -6621,22 +7013,21 @@ class Target:
         br = f".br{number}"
         co = f".co{number}"
         setup, test, body, bumps = self._loop_parts(stmt, number)
-        settled = None if _direct_raise(stmt.body) else self._settle(body)
+        settled = None if self._stopped_from_inside(stmt, tries) else self._settle(body)
         if settled is not None:
             return self._settled_loop(stmt, br, setup, test, settled, bumps, loops, tries), []
-        inner, _flags = self._lower_flow(body, loops + [(br, co)], tries)
+        inner, flags = self._lower_flow(body, loops + [(br, co)], tries)
         wrapped = [self._assign_name(co, self._const(0, stmt), stmt)] + inner
         for bump in bumps:
             wrapped.append(self._guard_flags([br], [bump], stmt))
         loop = self._make_while(self._and_flag_clear(br, test, stmt), wrapped or [self._pass(stmt)], stmt)
-        flags = [tries[-1][0]] if tries and _direct_raise(stmt.body) else []
         pieces = [
             self._assign_name(br, self._const(0, stmt), stmt),
             self._assign_name(co, self._const(0, stmt), stmt),
             *setup,
             loop,
         ]
-        return pieces, flags
+        return pieces, [flag for flag in flags if flag != co]
 
     def _settle(self, stmts):
         """The same pass of a loop with nothing left to skip after a break or continue. None if it cannot be written so.
@@ -6838,66 +7229,104 @@ class Target:
         return setup, test, body + list(stmt.body), [self._aug_by(index, self._const(1, stmt), stmt)]
 
     def _lower_try(self, stmt, loops, tries):
+        """try as a list of ifs. Each way out of it sets a flag, so finally still runs before the way out is taken."""
         if len(stmt.handlers) > 1:
             self._error(stmt, "use one except")
         handler = stmt.handlers[0] if stmt.handlers else None
         if handler is not None:
-            self._check_handler(handler)
+            self._check_handler(handler, stmt.body)
         self._flow += 1
-        err = f".err{self._flow}"
-        msg = f".msg{self._flow}"
-        body, _flags = self._lower_flow(stmt.body, loops, tries + [(err, msg)])
-        handler_body = []
+        err, msg = f".err{self._flow}", f".msg{self._flow}"
+        around = _Around(err if handler is not None else None, msg, f".out{self._flow}", len(loops), bool(stmt.finalbody))
+        inside = [*tries, around]
+        body, flags = self._lower_flow(stmt.body, loops, inside)
+        around.err = None  # except and else are not caught by this try
+        flags = [flag for flag in flags if flag != err]
+        pieces = []
         if handler is not None:
-            handler_body, _flags = self._lower_flow(handler.body, loops, tries)
+            pieces = [self._assign_name(err, self._const(0, stmt), stmt), self._assign_name(msg, self._const("", stmt), stmt)]
+            handler_body, handler_flags = self._lower_flow(handler.body, loops, inside)
             if handler.name:
                 handler_body = [self._assign_name(handler.name, self._name(msg, handler), handler)] + handler_body
-        else_body, _flags = self._lower_flow(stmt.orelse, loops, tries)
-        final_body, _flags = self._lower_flow(stmt.finalbody, loops, tries)
-        pieces = [
-            self._assign_name(err, self._const(0, stmt), stmt),
-            self._assign_name(msg, self._const("", stmt), stmt),
-            *body,
-        ]
-        if handler is not None or else_body:
-            pieces.append(self._make_if(
+            else_body, else_flags = self._lower_flow(stmt.orelse, loops, inside)
+            if else_body and flags:
+                else_body = [self._guard_flags(flags, else_body, stmt)]
+            flags = list(dict.fromkeys([*flags, *handler_flags, *else_flags]))
+            body.append(self._make_if(
                 self._compare_name(err, ast.Eq(), self._const(1, stmt), stmt),
                 handler_body or [self._pass(stmt)],
                 else_body,
                 stmt,
             ))
-        pieces.extend(final_body)
-        flags = []
-        if tries and (
-            _direct_raise(stmt.finalbody)
-            or _direct_raise(stmt.orelse)
-            or (handler is not None and _direct_raise(handler.body))
-        ):
-            flags.append(tries[-1][0])
-        return pieces, flags
+        if around.leave is not None:
+            pieces.append(self._assign_name(around.out, self._const(0, stmt), stmt))
+        pieces.extend(body)
+        if not stmt.finalbody:
+            return pieces, flags
+        final, final_flags = self._lower_flow(stmt.finalbody, loops, tries)
+        if flags and final_flags:
+            final = self._final_first(around, flags, final, final_flags, loops, stmt)
+        pieces.extend(final)
+        if around.leave is not None:
+            leave, leave_flags = self._lower_leave(around.leave, loops, tries)
+            pieces.append(self._make_if(self._compare_name(around.out, ast.Eq(), self._const(1, stmt), stmt), leave, [], stmt))
+            flags = [flag for flag in flags if flag != around.out] + leave_flags
+        return pieces, list(dict.fromkeys([*flags, *final_flags]))
 
-    def _check_handler(self, handler):
-        if handler.type is None:
+    def _final_first(self, around, flags, final, final_flags, loops, source):
+        """break, continue, or raise in finally replaces the way out that was waiting for finally to run."""
+        breaks = {co: br for br, co in loops}
+        waiting = [name for flag in flags for name in (flag, breaks.get(flag)) if name is not None]
+        before, after = [], []
+        for name in waiting:
+            held = f"{around.out}{name}"
+            before.append(self._assign_name(held, self._name(name, source), source))
+            before.append(self._assign_name(name, self._const(0, source), source))
+            after.append(self._assign_name(name, self._name(held, source), source))
+        return [*before, *final, self._guard_flags(final_flags, after, source)]
+
+    def _lower_leave(self, stmt, loops, tries):
+        """return, or stopping a script. With a finally to run first, the answer is kept until it has run."""
+        around = next((item for item in reversed(tries) if item.final), None)
+        if around is None:
+            return [stmt], []
+        pieces, around.leave = [], stmt
+        if isinstance(stmt, ast.Return) and getattr(self.current_proc, "yields", None) in {"list", "dict"}:
+            # A name of its own. A finally that calls this function again would replace the list that it gives back.
+            kept = f"kept {self.current_proc.name}"
+            if getattr(stmt.value, "id", None) != kept:
+                pieces.append(self._assign_name(kept, stmt.value, stmt))
+                around.leave = self._mark(ast.Return(value=self._name(kept, stmt)), stmt)
+        elif isinstance(stmt, ast.Return) and not hasattr(stmt, "kitty_kept"):
+            pieces.append(self._mark(_Keep(value=stmt.value), stmt))
+            around.leave = self._mark(ast.Return(value=self._const(kitty_syntax.NOTHING, stmt)), stmt)
+            around.leave.kitty_kept = True
+        return self._set_flags(pieces, around.out, loops[around.depth:], stmt)
+
+    def _set_flags(self, pieces, flag, loops, source):
+        """Leave a try, and every loop inside it that this is in."""
+        pieces.append(self._assign_name(flag, self._const(1, source), source))
+        for br, co in loops:
+            pieces.append(self._assign_name(br, self._const(1, source), source))
+            pieces.append(self._assign_name(co, self._const(1, source), source))
+        return pieces, [flag, *(co for _br, co in loops)]
+
+    def _check_handler(self, handler, body):
+        caught = getattr(handler.type, "id", None)
+        if handler.type is None or caught == "Exception":
             return
-        if isinstance(handler.type, ast.Name) and handler.type.id == "Exception":
-            return
-        self._error(handler, "except catches Exception. Scratch does not raise its own errors")
+        if caught != "StopIteration":
+            self._error(handler, "except catches Exception. Scratch does not raise its own errors")
+        for node in kitty_syntax.own_nodes(body):
+            if isinstance(node, ast.Raise) and getattr(getattr(node.exc, "func", node.exc), "id", None) != "StopIteration":
+                self._error(node, "except StopIteration only catches next(). Write except Exception")
 
     def _lower_raise(self, stmt, loops, tries):
-        if not tries:
-            self._error(stmt, "raise belongs inside try")
-        err, msg = tries[-1]
-        pieces = [
-            self._assign_name(err, self._const(1, stmt), stmt),
-            self._assign_name(msg, self._raise_message(stmt), stmt),
-        ]
-        flags = [err]
-        for br, co in loops:
-            pieces.append(self._assign_name(br, self._const(1, stmt), stmt))
-            pieces.append(self._assign_name(co, self._const(1, stmt), stmt))
-            if co not in flags:
-                flags.append(co)
-        return pieces, flags
+        around = next((item for item in reversed(tries) if item.err is not None), None)
+        if around is None:
+            self._error(stmt, _uncaught(tries))
+        message = self._assign_name(around.msg, self._raise_message(stmt), stmt)
+        return self._set_flags([message], around.err, loops[around.depth:], stmt)
 
     def _raise_message(self, stmt):
         exc = stmt.exc
@@ -6930,6 +7359,7 @@ class Target:
 
     def _at(self, value, index, source):
         node = ast.Subscript(value=value, slice=self._name(index, source), ctx=ast.Load())
+        node.kitty_position = True  # a loop over a dictionary reads its keys
         return self._mark(node, source)
 
     def _is_enum_call(self, node):
@@ -7121,8 +7551,35 @@ class Target:
         return folded
 
     def _slice_loop(self, length, sl, node, emit):
-        heads, length = self._pin_value(length, node)
         step = self._slice_step(sl, node)
+        heads, length, start, stop = self._slice_ends(length, sl, step, node)
+        cursor = self._hidden_var(node)
+        heads.append(self._store_value(cursor, start, node))
+        # Counting up, every position between the two ends is in the list.
+        body = emit(cursor) if step > 0 else [self._if_else(self._in_range(cursor, length, node), emit(cursor), [], node)]
+        body.append(self._change_var(cursor, Value("lit", step), node))
+        if step > 0:
+            done = self._not_value(self._binary("operator_lt", "text", "OPERAND1", Value("var", cursor), "OPERAND2", stop, True, node), node)
+        else:
+            done = self._not_value(self._binary("operator_gt", "text", "OPERAND1", Value("var", cursor), "OPERAND2", stop, True, node), node)
+        heads.append(self._repeat_until_block(done, body, node))
+        return heads
+
+    def _delete_slice(self, lst, sl, node):
+        """del items[1:3]"""
+        if self._slice_step(sl, node) != 1:
+            self._error(node, "del items[a:b] takes no step")
+        if sl.lower is None and sl.upper is None:
+            return [self._delete_all_items(lst, node)]
+        heads, _length, start, stop = self._slice_ends(self._length_of(lst), sl, 1, node)
+        # The items after the first one move up each time.
+        times = self._binary("operator_subtract", "number", "NUM1", stop, "NUM2", start, False, node)
+        first = self._sum(start, Value("lit", 1), node)
+        return [*heads, self._repeat_block(times, [self._delete_at(lst, first, node)], node)]
+
+    def _slice_ends(self, length, sl, step, node):
+        """(blocks, length, start, stop) of a slice, each read once."""
+        heads, length = self._pin_value(length, node)
         if step < 0:
             start_default = self._binary("operator_subtract", "number", "NUM1", length, "NUM2", Value("lit", 1), False, node)
             stop_default = Value("lit", -1)
@@ -7144,17 +7601,7 @@ class Target:
         heads.extend(more)
         more, stop = self._pin_value(stop, node)
         heads.extend(more)
-        cursor = self._hidden_var(node)
-        heads.append(self._store_value(cursor, start, node))
-        # Counting up, every position between the two ends is in the list.
-        body = emit(cursor) if step > 0 else [self._if_else(self._in_range(cursor, length, node), emit(cursor), [], node)]
-        body.append(self._change_var(cursor, Value("lit", step), node))
-        if step > 0:
-            done = self._not_value(self._binary("operator_lt", "text", "OPERAND1", Value("var", cursor), "OPERAND2", stop, True, node), node)
-        else:
-            done = self._not_value(self._binary("operator_gt", "text", "OPERAND1", Value("var", cursor), "OPERAND2", stop, True, node), node)
-        heads.append(self._repeat_until_block(done, body, node))
-        return heads
+        return heads, length, start, stop
 
     def _slice_bound(self, expr, length, default, node):
         if expr is None:
@@ -7194,6 +7641,13 @@ class Target:
         names = _target_names(target)
         if not names:
             self._error(stmt, "unpack into names")
+        if hasattr(value, "kitty_gens"):
+            if len(names) != value.kitty_width:
+                self._error(stmt, f"this generator yields {value.kitty_width} values")
+            return [
+                block for name, var in zip(names, self._next_value(value))
+                for block in self._assign_existing(name, Value("var", var), stmt)
+            ]
         if isinstance(value, ast.Call):
             proc = self._proc_from_call(value)
             if proc is not None and proc.returns and len(proc.results) > 1:
@@ -7488,7 +7942,15 @@ class Target:
             if test is not None:
                 body = [self._make_if(test, body, [], node)]
             loop = self._mark(ast.For(target=gen.target, iter=gen.iter, body=body, orelse=[]), node)
-            if self._must_expand(loop):
+            if hasattr(gen, "kitty_gens"):
+                self._flow += 1
+                tag = f"c{self._flow}"
+                for name in (f".it{tag}", f".more{tag}"):
+                    frame[name] = self._hidden_var(node)
+                with _reported(self.path):
+                    steps = kitty_syntax.generator_loop(loop, gen.iter, gen.kitty_gens, gen.kitty_width, gen.kitty_direct, tag)
+                pieces = self._lower_control(steps)
+            elif self._must_expand(loop):
                 pieces, _flags = self._expand_loop(loop, [], [])
             else:
                 pieces = [loop]
@@ -7510,6 +7972,8 @@ class Target:
             self._take_args(call, 0, "clear takes no values")
             return [self._delete_all_items(lst)]
         if name == "pop":
+            if hasattr(call, "kitty_del"):
+                self._error(call, "a set has no indexes. Write seen.discard(1)")
             if call.args:
                 self._error(call, "pop takes no index on a set")
             return [self._delete_at(lst, Value("lit", "last"), call)]
@@ -7956,6 +8420,258 @@ def _mutation(**fields):
     return mutation
 
 
+class _Keep(ast.stmt):
+    """Works out the answer of a return, which waits for finally to run."""
+
+    _fields = ("value",)
+
+
+class _Around:
+    """A try, for the code inside it."""
+
+    def __init__(self, err, msg, out, depth, final):
+        self.err, self.msg = err, msg  # what raise sets, or err is None where this try catches nothing
+        self.out = out  # set by a return that waits for finally
+        self.depth = depth  # how many loops the try itself is in
+        self.final = final
+        self.leave = None  # the return to do after finally
+
+
+class _Pieces:
+    """The code of a function with yield, cut into pieces that run without stopping.
+
+    Each piece has a number, and ends by choosing the piece that runs next. yield also stops the custom block there,
+    so the next call goes on with the piece after it. Piece 0 is the end.
+    """
+
+    def __init__(self, target, fn):
+        self.target = target
+        self.source = fn
+        self.pieces = []
+        self.current = None  # the open piece, or None where nothing can run
+        self.around = []  # the loops and trys that a break, return, or raise here would leave
+        self.count = 0
+        self.repeats = False  # a piece goes back to an earlier one
+        self._place(self._label())
+        self._walk(fn.body)
+        self._jump(0)
+        self._skip_empty()
+
+    def _skip_empty(self):
+        """A piece that only goes on to another one is left out."""
+        jumps = [
+            node for _number, body in self.pieces for stmt in body for node in ast.walk(stmt)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) in {".goto", ".yield"}
+        ]
+        onward = {
+            number: body[0].value.args[0].value for number, body in self.pieces[1:]
+            if len(body) == 1 and isinstance(body[0], ast.Expr) and getattr(body[0].value.func, "id", None) == ".goto"
+        }
+        for number in onward:
+            seen = {number}
+            while onward[number] in onward and onward[number] not in seen:
+                seen.add(onward[number])
+                onward[number] = onward[onward[number]]
+            if onward[number] in seen:
+                return  # while True: pass
+        for call in jumps:
+            call.args[0] = self.target._const(onward.get(call.args[0].value, call.args[0].value), self.source)
+        self.pieces = [(number, body) for number, body in self.pieces if number not in onward]
+
+    def statement(self):
+        """One statement that runs the pieces, starting from the one that .at names."""
+        body = self._choose(self.pieces)
+        if not self.repeats:
+            return self.target._make_if(self.target._const(True, self.source), body, [], self.source)
+        test = self.target._compare_name(".at", ast.Gt(), self.target._const(0, self.source), self.source)
+        return self.target._make_while(test, body, self.source)
+
+    def _choose(self, pieces):
+        """Test for each piece in turn. With many, halve them first."""
+        source = self.source
+        if len(pieces) > 4:
+            middle = len(pieces) // 2
+            number = self.target._const(pieces[middle][0], source)
+            # A piece in the first half can go on to one in the second.
+            return [
+                self.target._make_if(self.target._compare_name(".at", ast.Lt(), number, source), self._choose(pieces[:middle]), [], source),
+                self.target._make_if(
+                    self.target._compare_name(".at", ast.GtE(), copy.deepcopy(number), source), self._choose(pieces[middle:]), [], source),
+            ]
+        return [
+            self.target._make_if(self.target._compare_name(".at", ast.Eq(), self.target._const(number, source), source), body, [], source)
+            for number, body in pieces
+        ]
+
+    def _label(self):
+        """A piece that is not placed yet. Its number is given when it is."""
+        return [None]
+
+    def _place(self, label):
+        self._jump(label)
+        self.count += 1
+        label[0] = self.count
+        for call in label[1:]:
+            call.args[0].value = self.count
+        self.current = []
+        self.pieces.append((self.count, self.current))
+
+    def _own(self, name, args=()):
+        call = self.target._mark(ast.Call(func=self.target._name(name, self.source), args=list(args), keywords=[]), self.source)
+        return self.target._mark(ast.Expr(value=call), self.source)
+
+    def _to(self, label, name=".goto", args=()):
+        """The statement that makes label the next piece."""
+        number = 0 if label == 0 else label[0]
+        made = self._own(name, [self.target._const(number, self.source), *args])
+        if number is None:
+            label.append(made.value)  # filled in when the piece is placed
+        elif number and name == ".goto":
+            self.repeats = True
+        return made
+
+    def _jump(self, label):
+        if self.current is not None:
+            self.current.append(self._to(label))
+            self.current = None
+
+    def _branch(self, test, yes, no, source):
+        self.current.append(self.target._make_if(test, [self._to(yes)], [self._to(no)], source))
+        self.current = None
+
+    def _walk(self, stmts):
+        for stmt in stmts:
+            if self.current is None:
+                return
+            self._statement(stmt)
+
+    def _statement(self, stmt):
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Yield):
+            value = stmt.value.value
+            after = self._label()
+            self.current.append(self._to(after, ".yield", value.elts if isinstance(value, ast.Tuple) else [value]))
+            self.current.append(self._own(".halt"))
+            self.current = None
+            self._place(after)
+        elif not self._leaves(stmt):
+            self.current.append(stmt)
+        elif isinstance(stmt, ast.Return):
+            self._leave(lambda item: False)
+            self._jump(0)
+        elif isinstance(stmt, (ast.Break, ast.Continue)):
+            loop = self._leave(lambda item: item[0] == "loop")
+            if loop is None:
+                self.target._error(stmt, f"{type(stmt).__name__.lower()} is outside a loop")
+            self._jump(loop[1 if isinstance(stmt, ast.Break) else 2])
+        elif isinstance(stmt, ast.Raise):
+            self._raise(stmt)
+        elif isinstance(stmt, ast.If):
+            self._if(stmt)
+        elif isinstance(stmt, ast.Try):
+            self._try(stmt)
+        elif _loop_stmt(stmt):
+            self._loop(stmt)
+        else:
+            self.target._error(stmt, "yield cannot be inside this block")
+
+    def _leaves(self, stmt):
+        """The statement stops at a yield, or can jump out of itself."""
+        return (
+            any(isinstance(node, ast.Yield) for node in kitty_syntax.own_nodes([stmt]))
+            or _contains_return([stmt])
+            or (bool(self.around) and (_direct_break([stmt]) or _direct_raise([stmt])))
+        )
+
+    def _leave(self, found):
+        """Run the finally code of every try up to the one that a jump goes to."""
+        kept = self.around
+        try:
+            while self.around:
+                item = self.around[-1]
+                if found(item):
+                    return item
+                self.around = self.around[:-1]
+                if item[0] == "try":
+                    self._walk(copy.deepcopy(item[3]))
+        finally:
+            self.around = kept
+        return None
+
+    def _if(self, stmt):
+        yes, no, after = self._label(), self._label(), self._label()
+        self._branch(stmt.test, yes, no if stmt.orelse else after, stmt)
+        self._place(yes)
+        self._walk(stmt.body)
+        self._jump(after)
+        if stmt.orelse:
+            self._place(no)
+            self._walk(stmt.orelse)
+        self._place(after)
+
+    def _loop(self, stmt):
+        self.target._flow += 1
+        setup, test, body, bumps = self.target._loop_parts(stmt, self.target._flow)
+        again, bump, check, after = self._label(), self._label(), self._label(), self._label()
+        self.current.extend(setup)
+        always = isinstance(test, ast.Constant) and test.value is True
+        if not always:
+            self._jump(check)
+        self._place(again)
+        onward = bump if bumps else again if always else check
+        self.around = [*self.around, ("loop", after, onward)]
+        self._walk(body)
+        self.around = self.around[:-1]
+        if bumps:
+            if len(bump) > 1:
+                self._place(bump)
+            if self.current is not None:
+                self.current.extend(bumps)
+        if always:
+            self._jump(again)
+        else:
+            self._place(check)
+            self._branch(test, again, after, stmt)
+        self._place(after)
+
+    def _try(self, stmt):
+        if len(stmt.handlers) > 1:
+            self.target._error(stmt, "use one except")
+        handler = stmt.handlers[0] if stmt.handlers else None
+        if handler is not None:
+            self.target._check_handler(handler, stmt.body)
+        self.target._flow += 1
+        message = f".msg{self.target._flow}"
+        caught, after = self._label(), self._label()
+        if handler is not None and handler.name:
+            self.current.append(self.target._assign_name(message, self.target._const("", stmt), stmt))
+        outside = self.around
+        self.around = [*outside, ("try", caught if handler is not None else None, message, stmt.finalbody)]
+        self._walk(stmt.body)
+        self.around = [*outside, ("try", None, message, stmt.finalbody)]
+        if self.current is not None:
+            self._walk(stmt.orelse)
+        self._jump(after)
+        self._place(caught)
+        if handler is not None:
+            if handler.name:
+                self.current.append(self.target._assign_name(handler.name, self.target._name(message, handler), handler))
+            self._walk(handler.body)
+        self.around = outside
+        self._place(after)
+        self._walk(stmt.finalbody)
+
+    def _raise(self, stmt):
+        message = self.target._raise_message(stmt)
+        if not any(item[0] == "try" and item[1] is not None for item in self.around):
+            self.target._error(stmt, _uncaught([item for item in self.around if item[0] == "try"]))
+        held = f".raised{self.target._flow}"
+        self.current.append(self.target._assign_name(held, message, stmt))
+        caught = self._leave(lambda item: item[0] == "try" and item[1] is not None)
+        if self.current is not None:
+            self.current.append(self.target._assign_name(caught[2], self.target._name(held, stmt), stmt))
+        self._jump(caught[1])
+
+
 def _cblock_kind(stmt):
     if not isinstance(stmt, ast.With) or len(stmt.items) != 1:
         return None
@@ -8215,7 +8931,7 @@ def _direct_nodes(stmts, kinds, enter_loops, enter_try):
         if isinstance(stmt, ast.Try):
             chunks = [stmt.orelse, stmt.finalbody]
             chunks.extend(handler.body for handler in stmt.handlers)
-            if enter_try:
+            if enter_try or not stmt.handlers:
                 chunks.append(stmt.body)
             if any(_direct_nodes(chunk, kinds, enter_loops, enter_try) for chunk in chunks):
                 return True
@@ -8271,6 +8987,18 @@ def _reads_only(node):
     return True
 
 
+def _uncaught(tries):
+    return "nothing catches this raise. Add an except to the try" if tries else "raise belongs inside try"
+
+
+def _leaves_function(stmt):
+    return isinstance(stmt, ast.Return) or hasattr(stmt, "kitty_leave")
+
+
+def _contains_leave(stmts):
+    return any(_leaves_function(stmt) or any(map(_contains_leave, _flow_bodies(stmt))) for stmt in stmts)
+
+
 def _direct_raise(stmts):
     return _direct_nodes(stmts, (ast.Raise,), True, False)
 
@@ -8308,7 +9036,8 @@ def _returns_boolean(fn):
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 continue
-            if isinstance(stmt, ast.Return) and stmt.value is not None:
+            nothing = isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant) and stmt.value.value == kitty_syntax.NOTHING
+            if isinstance(stmt, ast.Return) and stmt.value is not None and not nothing:
                 flags.append(_expr_is_boolean(stmt.value))
             for body in _flow_bodies(stmt):
                 walk(body)
@@ -8318,14 +9047,7 @@ def _returns_boolean(fn):
 
 
 def _contains_return(stmts):
-    for stmt in stmts:
-        if isinstance(stmt, ast.Return):
-            return True
-        if isinstance(stmt, ast.If) and (_contains_return(stmt.body) or _contains_return(stmt.orelse)):
-            return True
-        if isinstance(stmt, (ast.While, ast.For, ast.With)) and _contains_return(stmt.body):
-            return True
-    return False
+    return any(isinstance(stmt, ast.Return) or any(map(_contains_return, _flow_bodies(stmt))) for stmt in stmts)
 
 
 def _is_bool_arg(arg, default):
@@ -8528,6 +9250,7 @@ def _stores_and_calls(fn):
             stored.add(_name_key(node))
         elif isinstance(node, ast.Call):
             called.add(getattr(node.func, "attr", getattr(node.func, "id", None)))
+        called.update(getattr(node, "kitty_gens", ()))
     return {key for key in stored if key and (key[0] == "." or key in outside)}, called
 
 

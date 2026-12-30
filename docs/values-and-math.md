@@ -30,6 +30,37 @@ if score > 10 and kitty.touching("edge"):
     kitty.hide()
 ```
 
+### None
+
+`None` means "no value yet". Test for it with `is None` and `is not None`.
+
+```python
+best = None
+
+def finish(time):
+    global best
+    if best is None or time < best:
+        best = time
+```
+
+A function whose `return` never runs gives `None`:
+
+```python
+def find_even(numbers):
+    for n in numbers:
+        if n % 2 == 0:
+            return n
+
+if find_even([1, 3, 5]) is None:
+    kitty.say("no even number")
+```
+
+Scratch has no empty value, so Kitty keeps the text `None`. A variable that holds the text `"None"`, or `"none"`, is therefore `None` too. An input can have `None` as its default, also one that takes a list, as in `def show(items=None):`. A list variable of its own cannot be `None`. Use an empty list.
+
+`is` and `is not` also compare two lists or dictionaries. `a is b` is true when both names point at the same one. For numbers and text, `is` does the same as `==`.
+
+### Math functions
+
 `import math` and `from math import sin` both work. Sine, cosine, tangent, and their inverses take radians, the same as Python. A full turn is `2 * math.pi` radians, about 6.28, which is the same turn as 360 degrees. A quarter turn is `math.pi / 2`, the same as 90 degrees. `math.pi` and `math.e` are the usual constants. `kitty.sin` stays in degrees, because that is the Scratch block.
 
 ```python

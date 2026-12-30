@@ -34,10 +34,11 @@ for name in scores:
 kitty.say(scores.get("nope", 0))
 scores.update({"bea": 4})
 gone = scores.pop("ada")
+del scores["bea"]
 scores.clear()
 ```
 
-`scores["ada"]` reads the value. Assigning a missing key adds it. `get` uses the second value when the key is missing. `update` adds those pairs and keeps the keys that are already there. `pop` reads a value and removes that key. `clear` deletes every key and value. `{}` starts an empty dictionary.
+`scores["ada"]` reads the value. Assigning a missing key adds it. `get` uses the second value when the key is missing. `update` adds those pairs and keeps the keys that are already there. `pop` reads a value and removes that key. `del` removes a key without reading its value. `clear` deletes every key and value. `{}` starts an empty dictionary.
 
 A dictionary name points at one dictionary. `other = scores` points both names at that dictionary.
 

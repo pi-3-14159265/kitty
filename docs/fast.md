@@ -134,6 +134,9 @@ def start():
   often, keep a list of 0 and 1 and read `seen[x]`.
 - Keep numbers as numbers. Text is slower to compare and to join.
 - Keep `kitty.wait` and `kitty.say` out of the function that does the work.
+- Keep [generators](generators.md) out of it too. One value from `yield` takes
+  8 to 10 times as long as one pass of a simple `while` loop, and `--fast` does
+  not change that.
 
 ## What Scratch can and cannot do
 

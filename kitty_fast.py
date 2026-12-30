@@ -350,9 +350,11 @@ class Optimizer:
                 continue
             if len(found) == 1 and not self._ignored(found[0]):
                 self.functions[name] = _Function(found[0], self.receiver)
+        answers = {name: self._boolean(name) for name in self.functions if self._gives_value(name)}
         for index, stmt in enumerate(self.stmts):
             if isinstance(stmt, ast.FunctionDef) and not self._ignored(stmt):
                 stmt.body = self._clean(stmt.body)
+        self._keep_answers(answers)
         self._study()
         for name in self._callees_first():
             self._improve(name)
@@ -361,7 +363,15 @@ class Optimizer:
         for info in self.functions.values():
             info.fn.body = self._search(info.fn.body)
             ast.fix_missing_locations(info.fn)
+        self._keep_answers(answers)
         return self.stmts
+
+    def _keep_answers(self, answers):
+        """A function whose returns were all in code that never runs still gives an answer."""
+        for name, boolean in answers.items():
+            if name in self.functions and not (self._boolean(name) if boolean else self._gives_value(name)):
+                fn = self.functions[name].fn
+                fn.body.append(ast.copy_location(ast.Return(value=_const(False if boolean else "None", fn)), fn))
 
     # -- facts
 
@@ -391,13 +401,14 @@ class Optimizer:
         if not isinstance(call, ast.Call):
             return None
         func = call.func
+        name = None
         if self.receiver:
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == self.receiver:
-                return func.attr if func.attr in self.functions else None
-            return None
-        if isinstance(func, ast.Name) and func.id in self.functions:
-            return func.id
-        return None
+                name = func.attr
+        elif isinstance(func, ast.Name):
+            name = func.id
+        # Calling an async function only sends a message.
+        return name if name in self.functions and not hasattr(self.functions[name].fn, "kitty_async") else None
 
     def _calls_out(self, call):
         """A call this file cannot see into, other than Python's own conversions and Scratch's own blocks."""
@@ -418,13 +429,14 @@ class Optimizer:
             if self._decorator(info.fn) is None:
                 self.waiting.add(name)  # a script, or a block with warp=False
             for node in ast.walk(info.fn):
+                calls.update(callee for callee in getattr(node, "kitty_gens", ()) if callee in self.functions)
                 if isinstance(node, ast.Call):
                     callee = self._callee(node)
                     if callee:
                         calls.add(callee)
                     label = getattr(node.func, "attr", getattr(node.func, "id", None))
                     owner = getattr(getattr(node.func, "value", None), "id", None)
-                    if label in _WAITS or owner in self.waits_on:
+                    if label in _WAITS or owner in self.waits_on or hasattr(node, "kitty_wait"):
                         self.waiting.add(name)
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in info.globals:
                     writes.add(node.id)
@@ -550,7 +562,7 @@ class Optimizer:
     def _improve(self, name):
         info = self.functions[name]
         fn = info.fn
-        if info.has_nested or info.nonlocal_:
+        if info.has_nested or info.nonlocal_ or hasattr(fn, "kitty_yields"):
             return
         self.caller = info
         self.caller_locals = (set(info.params) | _stored_names(fn.body)) - info.globals
@@ -583,6 +595,8 @@ class Optimizer:
         if info is None or name == caller or name in self.cyclic or name in self.waiting:
             return False
         fn = info.fn
+        if hasattr(fn, "kitty_yields"):
+            return False  # calling it runs none of its code
         if self._decorator(fn) is None or info.has_nested or info.nonlocal_ or (self.own_int and self._boolean(name)):
             return False
         args = fn.args
@@ -604,7 +618,7 @@ class Optimizer:
             return False
         if self._collection(name):
             return False
-        kinds = {_boolean_expr(value) for value in returns}
+        kinds = {_boolean_expr(value) for value in returns if not _is_none(value)}
         if len(kinds) > 1:
             return False
         return self._tail_form(fn.body) is not None
@@ -743,7 +757,7 @@ class Optimizer:
                 return
             for child in ast.iter_child_nodes(node):
                 visit(child, always, False)
-            if isinstance(node, ast.Call) and (self._callee(node) or getattr(node.func, "attr", None) == "pop"):
+            if hasattr(node, "kitty_gens") or isinstance(node, ast.Call) and (self._callee(node) or getattr(node.func, "attr", None) == "pop"):
                 found.append((node, always, condition))
 
         if isinstance(stmt, ast.AugAssign):
@@ -892,7 +906,7 @@ class Optimizer:
     def _boolean(self, name):
         if self._decorator(self.functions[name].fn) == "boolean":
             return True
-        values = self._returns(name)
+        values = [value for value in self._returns(name) if value is not None and not _is_none(value)]
         return bool(values) and all(_boolean_expr(value) for value in values)
 
     def _single_expression(self, name):
@@ -1058,7 +1072,7 @@ class Optimizer:
                     if not self._harmless(value):
                         out.append(ast.copy_location(ast.Expr(value=value), stmt) if isinstance(value, ast.Call) else _assign(self._temp("unused"), value, stmt))
                     break
-                if boolean:
+                if boolean and not _is_none(value):
                     if isinstance(value, ast.Constant):
                         value = _const(int(bool(value.value)), stmt)
                     else:
@@ -1073,7 +1087,7 @@ class Optimizer:
                 return out
             out.append(stmt)
         if target is not None:
-            out.append(self._put(target, _const(0, source), source))  # Kitty's answer when no return ran
+            out.append(self._put(target, _const("None", source), source))  # no return ran
         return out
 
     @staticmethod
@@ -1214,6 +1228,7 @@ class Optimizer:
                 for node in ast.walk(stmt):
                     if isinstance(node, ast.Name) and not (isinstance(stmt, ast.FunctionDef) and stmt.name == node.id):
                         used.add(node.id)
+                    used.update(getattr(node, "kitty_gens", ()))
             for name, info in list(self.functions.items()):
                 if self.sites.get(name) and name not in used and self._decorator(info.fn) is not None and name not in self.strings:
                     self.stmts[:] = [stmt for stmt in self.stmts if stmt is not info.fn]
@@ -1346,15 +1361,17 @@ class Plan:
     def callee(self, call):
         """The function of this file that a call runs, or None."""
         func = call.func
+        found = []
         if self.receiver:
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == self.receiver:
                 found = self.by_name.get(func.attr, [])
-                return found[0] if len(found) == 1 else None
-            return None
-        if isinstance(func, ast.Name) and self.key(func, self.where.get(id(call))) == (None, func.id):
+        elif isinstance(func, ast.Name) and self.key(func, self.where.get(id(call))) == (None, func.id):
             found = self.by_name.get(func.id, [])
-            return found[0] if len(found) == 1 else None
-        return None
+        return found[0] if len(found) == 1 and not hasattr(found[0], "kitty_async") else None
+
+    def _asked(self, node):
+        """The functions with yield that a node asks for a value."""
+        return [fn for name in getattr(node, "kitty_gens", ()) for fn in self.by_name.get(name, [])]
 
     def _known_name(self, func):
         label = getattr(func, "attr", getattr(func, "id", None))
@@ -1380,13 +1397,14 @@ class Plan:
         for fn in self.functions:
             calls = set()
             for node in ast.walk(fn):
+                calls.update(id(asked) for asked in self._asked(node))
                 if isinstance(node, ast.Call):
                     callee = self.callee(node)
                     if callee is not None:
                         calls.add(id(callee))
                     label = getattr(node.func, "attr", getattr(node.func, "id", None))
                     owner = getattr(getattr(node.func, "value", None), "id", None)
-                    if label in _WAITS or owner in waits_on:
+                    if label in _WAITS or owner in waits_on or hasattr(node, "kitty_wait"):
                         waiting.add(id(fn))
             if any(isinstance(item, ast.Call) and item.keywords for item in fn.decorator_list):
                 waiting.add(id(fn))  # @kitty.block(warp=False)
@@ -1412,7 +1430,8 @@ class Plan:
 
         nested = {key for key, scope in self.scopes.items() if scope.parent is not None}
         scripts = {id(fn) for fn in self.functions if self._is_script(fn)}
-        return (waiting - scripts) | {name for name in edges if reaches(name)} | nested
+        makers = {id(fn) for fn in self.functions if hasattr(fn, "kitty_yields")}
+        return (waiting - scripts) | {name for name in edges if reaches(name)} | nested | makers
 
     @staticmethod
     def _is_script(fn):
@@ -1529,6 +1548,8 @@ class Plan:
                 rebinds.add(id(scope.fn) if scope is not None else None)
         if not rebinds:
             return False
+        if hasattr(self.scopes[fn_id].fn, "kitty_yields"):
+            return True  # it can go on much later
         seen, stack = set(), [fn_id]
         while stack:
             current = stack.pop()
@@ -1536,9 +1557,10 @@ class Plan:
                 continue
             seen.add(current)
             for node in ast.walk(self.scopes[current].fn):
+                stack.extend(id(asked) for asked in self._asked(node))
                 if isinstance(node, ast.Call):
                     label = getattr(node.func, "attr", getattr(node.func, "id", None))
-                    if label in _WAITS:
+                    if label in _WAITS or hasattr(node, "kitty_wait"):
                         return True  # another script gets a turn
                     callee = self.callee(node) if id(node) in self.where else None
                     if callee is not None:
@@ -1659,7 +1681,7 @@ class Plan:
             value = parent.value
             if any(self.key(item, self.where.get(id(node))) == key for item in ast.walk(value)):
                 return False
-            if any(isinstance(item, ast.Call) and self.callee(item) for item in ast.walk(value)):
+            if any(self._asked(item) or isinstance(item, ast.Call) and self.callee(item) for item in ast.walk(value)):
                 return False  # the call could read the list, which is already empty by then
             if kind == "dict":
                 return isinstance(value, ast.Dict)
@@ -1818,7 +1840,12 @@ class Plan:
         return [(key, bound)]
 
     def _calls_functions(self, node):
-        return any(isinstance(item, ast.Call) and (self._known_name(item.func) or isinstance(item.func, (ast.Attribute, ast.Lambda))) for item in ast.walk(node))
+        """Other code can run here. That includes a yield, where the code that asked for the value goes on."""
+        return any(
+            isinstance(item, ast.Yield) or hasattr(item, "kitty_gens")
+            or isinstance(item, ast.Call) and (self._known_name(item.func) or isinstance(item.func, (ast.Attribute, ast.Lambda)))
+            for item in ast.walk(node)
+        )
 
     def _can_change(self, nodes, key, scope):
         """These statements can give the name a new value, themselves or through a function they call."""
@@ -2014,6 +2041,10 @@ class Plan:
 
 
 # ------------------------------------------------------------------ questions about one function
+
+def _is_none(node):
+    return isinstance(node, ast.Constant) and node.value == "None"
+
 
 def always_returns(stmts):
     return _always_returns(stmts)

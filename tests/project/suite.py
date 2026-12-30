@@ -30,6 +30,9 @@ memory = [0] * SIZE
 screen = [[0] * WIDE for _ in range(3)]
 spot = 0
 acc = 0
+target = None
+landed = ""
+noted = ""
 
 
 def expect(name, ok: bool):
@@ -717,6 +720,131 @@ def run_dicts():
     expect("dict clear", len(scores) == 0)
 
 
+def give_back(n):
+    global noted
+    try:
+        if n > 1:
+            return n
+        noted = noted + "body "
+    finally:
+        noted = noted + "end "
+    return 0
+
+
+def value_first():
+    x = 1
+    try:
+        return x
+    finally:
+        x = 5
+
+
+def out_of_loops(n):
+    global noted
+    for i in range(4):
+        try:
+            for j in range(4):
+                try:
+                    if i + j == n:
+                        return i * 10 + j
+                finally:
+                    noted = noted + "i"
+        finally:
+            noted = noted + "o"
+    return 99
+
+
+def replaced(n):
+    for _ in range(3):
+        try:
+            return 1
+        finally:
+            if n == 2:
+                break
+    return 9
+
+
+def listed(n):
+    made = [n]
+    try:
+        return made
+    finally:
+        made.append(7)
+        if n > 0:
+            listed(n - 1)
+
+
+def skipping():
+    global noted
+    for i in range(5):
+        try:
+            if i == 1:
+                continue
+            if i == 3:
+                break
+            noted = noted + "t"
+        except Exception:
+            noted = noted + "x"
+        else:
+            noted = noted + "e"
+        finally:
+            noted = noted + "f"
+        noted = noted + "a "
+
+
+def passed_on():
+    global noted
+    try:
+        try:
+            raise Exception("in")
+        finally:
+            noted = noted + "f"
+        noted = noted + "x"
+    except Exception as problem:
+        noted = noted + str(problem)
+
+
+@kitty.when_receive("leave early")
+def leave_script():
+    global noted
+    try:
+        for i in range(5):
+            if i == 2:
+                return
+            noted = noted + str(i)
+    finally:
+        noted = noted + "f"
+    noted = noted + "x"
+
+
+def run_finally():
+    global area, noted
+    area = "finally"
+    noted = ""
+    expect("return", give_back(5) == 5)
+    expect("runs", noted == "end ")
+    expect("no return", give_back(1) == 0)
+    expect("runs too", noted == "end body end ")
+    expect("value first", value_first() == 1)
+    noted = ""
+    expect("loops", out_of_loops(5) == 23)
+    expect("each loop", noted == "iiiioiiiioiiiio")
+    expect("waits", replaced(1) == 1)
+    expect("break wins", replaced(2) == 9)
+    kept = listed(2)
+    expect("list", kept[0] == 2)
+    expect("list after", len(kept) == 2)
+    noted = ""
+    skipping()
+    expect("break continue", noted == "tefa ftefa f")
+    noted = ""
+    passed_on()
+    expect("raise", noted == "fin")
+    noted = ""
+    kitty.broadcast_and_wait("leave early")
+    expect("script", noted == "01f")
+
+
 def run_try():
     global area
     area = "try"
@@ -777,6 +905,234 @@ def run_tuples_sets():
     expect("set()", len(bag) == 2)
     folded = {n for n in raw}
     expect("set comp", len(folded) == 2)
+
+
+def find_even(numbers):
+    for n in numbers:
+        if n % 2 == 0:
+            return n
+
+
+def price_named(cost):
+    prices = {"a": 1, "b": 2}
+    for name in prices:
+        if prices[name] == cost:
+            return name
+
+
+def leave_early(n):
+    global spot
+    if n > 2:
+        return
+    spot += 1
+
+
+def first_of(items=None, other=7):
+    if items is None:
+        return other
+    return items[0]
+
+
+def run_none():
+    global area, spot, target
+    area = "none"
+    target = None
+    mark = 0
+    if target is None:
+        mark = 1
+    expect("is None", mark == 1)
+    target = 3
+    expect("is not None", target is not None)
+    expect("no return", find_even([1, 3]) is None)
+    expect("return", find_even([1, 4]) == 4)
+    expect("again", find_even([5]) is None)
+    expect("return key", price_named(2) == "b")
+    expect("return no key", price_named(3) is None)
+    spot = 0
+    leave_early(1)
+    leave_early(5)
+    expect("bare return", spot == 1)
+    expect("list None", first_of() == 7)
+    expect("list given", first_of([4, 5]) == 4)
+    items = [1, 2, 3, 4, 5, 6, 7]
+    same = items
+    twin = [1, 2, 3, 4, 5, 6, 7]
+    expect("is", same is items)
+    expect("is not", twin is not items)
+    del items[0]
+    del items[-1]
+    expect("del first", items[0] == 2)
+    expect("del last", items[-1] == 6)
+    del items[1:3]
+    expect("del slice", len(items) == 3)
+    expect("del slice rest", items[1] == 5)
+    del items[2], items[0]
+    expect("del two", items[0] == 5)
+    expect("del shared", len(same) == 1)
+    del same
+    ages = {"ada": 3, "bo": 5, "cy": 9}
+    del ages["bo"]
+    names = ""
+    for name in ages:
+        if name == "zed":
+            break
+        names = names + str(name)
+    expect("del key", names == "adacy")
+
+
+def count_to(limit):
+    n = 1
+    while n <= limit:
+        yield n
+        n += 1
+
+
+def naturals(start=1):
+    global spot
+    n = start
+    while True:
+        spot = n
+        yield n
+        n += 1
+
+
+def evens(source):
+    for n in source:
+        if n % 2 == 0:
+            yield n
+
+
+def take(count, source):
+    if count <= 0:
+        return
+    for x in source:
+        yield x
+        count -= 1
+        if count == 0:
+            return
+
+
+def walk(n):
+    if n > 7:
+        return
+    yield from walk(n * 2)
+    yield n
+    yield from walk(n * 2 + 1)
+
+
+def with_index(items):
+    i = 0
+    for item in items:
+        yield i, item
+        i += 1
+
+
+def careful():
+    for n in range(4):
+        try:
+            if n == 1:
+                continue
+            if n == 2:
+                raise Exception("two")
+            yield n
+        except Exception as problem:
+            yield problem
+        finally:
+            yield "f"
+    yield "end"
+
+
+def add_two(source):
+    try:
+        a = next(source)
+        b = next(source)
+        return a + b
+    except StopIteration:
+        return "ran out"
+
+
+def run_generators():
+    global area, spot
+    area = "yield"
+    total = 0
+    for n in count_to(4):
+        total += n
+    expect("for", total == 10)
+    spot = 0
+    numbers = naturals()
+    expect("lazy", spot == 0)
+    expect("next", next(numbers) == 1)
+    expect("next 2", next(numbers) == 2)
+    expect("one at a time", spot == 2)
+    for n in numbers:
+        if n == 6:
+            break
+    expect("goes on", next(numbers) == 7)
+    other = naturals(50)
+    expect("own values", next(other) + next(numbers) == 58)
+    text = ""
+    for n in take(3, evens(naturals())):
+        text = text + str(n) + " "
+    expect("chain", text == "2 4 6 ")
+    text = ""
+    for n in walk(1):
+        text = text + str(n)
+    expect("recursion", text == "4251637")
+    total = 0
+    for i, item in with_index([5, 6, 7]):
+        total += i * item
+    expect("two values", total == 20)
+    text = ""
+    for part in careful():
+        text = text + str(part) + " "
+    expect("try", text == "0 f f two f 3 f end ")
+    expect("stop", add_two(count_to(1)) == "ran out")
+    expect("no stop", add_two(count_to(2)) == 3)
+    short = count_to(1)
+    expect("default", next(short, 9) + next(short, 9) == 10)
+    expect("ended", next(short, None) is None)
+    made = list(count_to(5))
+    expect("list", len(made) == 5)
+    made.extend(count_to(2))
+    expect("extend", made[-1] == 2)
+    squares = [n * n for n in count_to(6) if n > 3]
+    expect("comp", squares[0] == 16)
+    expect("comp len", len(squares) == 3)
+
+
+async def leap(height=9, name="cat", high=False):
+    global landed
+    landed = landed + str(name) + str(height) + " "
+    if high:
+        landed = landed + "high "
+        return
+    landed = landed + "low "
+
+
+async def leap_twice():
+    await leap(1)
+    await leap(2, "dog", high=True)
+
+
+def run_async():
+    global area, landed
+    area = "async"
+    landed = ""
+    kitty.broadcast_and_wait("leap")
+    expect("defaults", landed == "cat9 low ")
+    landed = ""
+    kitty.broadcast_and_wait("leap_twice")
+    expect("await", landed == "cat1 low dog2 high ")
+    leap(name="bee", height=3)
+    expect("does not wait", landed == "cat1 low dog2 high ")
+    kitty.wait(0.1)
+    expect("runs", landed == "cat1 low dog2 high bee3 low ")
+    felix.crawl()
+    before = felix.x_position()
+    felix.slide(5, twice=True)
+    kitty.wait(0.1)
+    expect("sprite async", felix.x_position() == before + 10)
+    expect("sprite yield", before == 18)
 
 
 def clamp(n):
@@ -1053,7 +1409,10 @@ run_grids()
 run_machine()
 run_dicts()
 run_try()
+run_finally()
 run_tuples_sets()
+run_none()
+run_generators()
 double = lambda n: n * 2
 big_check = lambda n: n > 3
 run_functions()
@@ -1067,6 +1426,7 @@ run_looks()
 run_sensing()
 run_sprites()
 run_events()
+run_async()
 kitty.say(f"passed {passed}")
 kitty.wait(1.2)
 kitty.say(f"failed {failed}")

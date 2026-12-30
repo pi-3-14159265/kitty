@@ -13,6 +13,9 @@ operations that Python does not define.
 | `@kitty.when_backdrop("name")` | when backdrop switches to [name] |
 | `@kitty.when_receive("message")` | when I receive [message] |
 | `kitty.broadcast("message")` | broadcast [message] |
+| `async def jump():` | when I receive [jump] |
+| `jump()` | broadcast [jump] |
+| `await jump()` | broadcast [jump] and wait |
 
 ## Movement
 
@@ -42,7 +45,7 @@ operations that Python does not define.
 | repeat until [condition] | `while not condition:` |
 | forever | `while True:` |
 | wait 1 second | `kitty.wait(1)` |
-| stop [this script] | `kitty.stop("this script")` |
+| stop [this script] | `kitty.stop("this script")` or `return` |
 
 ## Variables and lists
 
@@ -51,7 +54,7 @@ operations that Python does not define.
 | set [score] to 0 | `score = 0` |
 | change [score] by 1 | `score += 1` |
 | add [thing] to [items] | `items.append("thing")` |
-| delete item 1 of [items] | `items.pop(0)` |
+| delete item 1 of [items] | `items.pop(0)` or `del items[0]` |
 | item 1 of [items] | `items[0]` |
 | length of [items] | `len(items)` |
 

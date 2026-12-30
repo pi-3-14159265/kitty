@@ -27,7 +27,7 @@ def greet(name):
 greet("hi")
 ```
 
-`@kitty.block` means the same thing. Write it when you want the kind of function to be obvious. `@kitty.block` cannot `return`.
+`@kitty.block` means the same thing. Write it when you want the kind of function to be obvious. `@kitty.block` cannot return a value. `return` on its own is fine. It ends the block early.
 
 ```python
 @kitty.block
@@ -62,7 +62,7 @@ kitty.say(double(1) + double(2))
 kitty.say(double(double(3)))
 ```
 
-Every number function needs a `return` somewhere. A path that never reaches one leaves the answer at `0`. In `clamp`, a negative `n` returns `0` and skips the rest. A huge `n` returns `10`. Anything else returns `n`.
+Every number function needs a `return` somewhere. A path that never reaches one gives [`None`](values-and-math.md#none). In `clamp`, a negative `n` returns `0` and skips the rest. A huge `n` returns `10`. Anything else returns `n`.
 
 `@kitty.boolean` returns a true-or-false test you can put in `if`. Kitty stores true as `1` and false as `0`. A `return` that is a comparison, `and`, `or`, `not`, `True`, or `False` is a boolean function even without the decorator. If you are not sure which kind you made, write `@kitty.boolean` or `@kitty.number`.
 
@@ -109,6 +109,10 @@ def factorial(n):
 ```
 
 `factorial(3)` calls `factorial(2)`, which calls `factorial(1)`. The inner call returns `1`. Then `factorial(2)` returns `2 * 1`, and `factorial(3)` returns `3 * 2`. The answer is `6`.
+
+### Values one at a time
+
+A function with `yield` hands out its values one at a time and pauses after each one. See [Generators](generators.md).
 
 ### What you see in Scratch
 

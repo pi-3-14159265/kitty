@@ -73,6 +73,17 @@ copy.append(7)
 
 `copy` is `[1, 2, 3, 7]`. `a` is still `[1, 2, 3]`.
 
+`del` takes items out of a list. Use an index, or a slice for more than one.
+
+```python
+items = [1, 2, 3, 4, 5]
+del items[0]
+del items[-1]
+del items[0:2]
+```
+
+The list goes from `[2, 3, 4, 5]` to `[2, 3, 4]` to `[4]`. Every name for that list sees the change. A slice with a step, as in `del items[::2]`, does not work. `del items` removes the name, not the list.
+
 A function input points at the caller's list.
 
 ```python

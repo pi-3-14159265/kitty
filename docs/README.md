@@ -22,6 +22,7 @@ then compiles a Scratch 3 `.sb3` project.
 - [Lists](lists.md)
 - [Dictionaries](dictionaries.md)
 - [Functions](functions.md)
+- [Generators: yield and next](generators.md)
 - [Sprites](sprites.md)
 - [Names and scope](names-and-scope.md)
 - [Tuples and sets](tuples-and-sets.md)
