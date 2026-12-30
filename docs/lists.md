@@ -73,6 +73,29 @@ copy.append(7)
 
 `copy` is `[1, 2, 3, 7]`. `a` is still `[1, 2, 3]`.
 
+A new list can use the items of the one it replaces.
+
+```python
+a = [1, 2, 3]
+a = [a[2], a[1], a[0]]
+a = [n * 10 for n in a]
+a = a[1:]
+```
+
+`a` goes from `[3, 2, 1]` to `[30, 20, 10]` to `[20, 10]`.
+
+`x if test else y` can pick between two lists. It gives you that list, not a copy.
+
+```python
+score = 0
+red = [1]
+blue = [2, 3]
+team = red if score > 5 else blue
+team.append(4)
+```
+
+`score` is `0`, so `team` is `blue`, and `blue` is now `[2, 3, 4]`.
+
 `del` takes items out of a list. Use an index, or a slice for more than one.
 
 ```python
@@ -160,6 +183,37 @@ kitty.say(grid[0][0])
 
 `other[0][1] = 9` changes the grid both names point at, so `grid[0][1]` is `9`. The later `grid = [[0, 0], [0, 0]]` points `grid` at a new grid. `other[0][1]` is still `9`, and the new `grid[0][0]` is `0`.
 
+Loops can make a grid, and the sizes can be worked out while the project runs.
+
+```python
+def times_table(rows, cols):
+    return [[r * c for c in range(cols)] for r in range(rows)]
+
+table = times_table(3, 5)
+turned = [[table[r][c] for r in range(len(table))] for c in range(len(table[0]))]
+kitty.say(turned[4][2])
+```
+
+`table` has 3 rows of 5. `turned` has 5 rows of 3, and `turned[4][2]` is `8`. Every row needs the same length, so `[[0] * r for r in range(5)]` is an error.
+
+`append` adds a row to a grid with two dimensions. Start with `[]` to build the whole grid that way.
+
+```python
+def build(count):
+    grid = []
+    for r in range(count):
+        row = []
+        for c in range(3):
+            row.append(r + c)
+        grid.append(row)
+    return grid
+
+steps = build(4)
+kitty.say(steps[3][2])
+```
+
+A row is copied into the grid. Changing `row` later does not change `grid`, which is different from Python. Give every added row the same length. Kitty cannot check that while the project runs.
+
 A function input points at the caller's grid.
 
 ```python
@@ -173,4 +227,4 @@ kitty.say(board[0][1])
 
 `paint` points its `grid` at `board`, then changes that square. `board[0][1]` is `8`.
 
-`append`, `extend`, `insert`, `remove`, `pop`, `clear`, and the `kitty` list blocks stay on one-dimensional lists. Change a grid square with `grid[row][col] = value`. `value in grid` still searches every square. A new grid written with `[[...], [...]]` keeps one length for every row.
+`extend`, `insert`, `remove`, `pop`, `clear`, and the `kitty` list blocks stay on one-dimensional lists. Change a grid square with `grid[row][col] = value`. `value in grid` still searches every square. A whole row is not a value of its own, so read `grid[row][col]` and count rows with `range(len(grid))`.

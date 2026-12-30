@@ -71,7 +71,8 @@ run fewer blocks. These are measured times in billionths of a second:
 - **Names that never change.** `SIZE = 64` becomes `64` where you read it, and
   sums of plain numbers are done while building.
 - **Lists and grids.** A list that is always the same list becomes one ordinary
-  Scratch list. Other lists stay in a shared list.
+  Scratch list. Other lists stay in a shared list. A grid needs plain numbers
+  or names that never change for its sizes, as in `[[0] * 8 for _ in range(6)]`.
 - **Indexes.** `items[i]` checks for `i` below 0. When `i` can never be below 0,
   the check goes.
 - **`return`.** It becomes `stop this script`.

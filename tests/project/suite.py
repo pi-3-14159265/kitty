@@ -27,6 +27,8 @@ polls = 0
 SIZE = 8
 WIDE = 4
 memory = [0] * SIZE
+field = [[0] * 4 for r in range(3)]
+printed = kitty.list("printed", [], scratch=True)
 screen = [[0] * WIDE for _ in range(3)]
 spot = 0
 acc = 0
@@ -300,6 +302,12 @@ def run_text():
     expect("lstrip", "  hi".lstrip() == "hi")
     expect("rstrip", "hi  ".rstrip() == "hi")
     expect("split", "a-b".split("-")[0] == "a")
+    words = "  go   north\tnow\n".split()
+    expect("split words", words[0] == "go" and words[2] == "now")
+    expect("split count", len(words) == 3)
+    expect("split none", len("   ".split()) == 0)
+    words = (words[1] + " " + words[0]).split()
+    expect("split joined", words[0] == "north" and words[1] == "go")
     expect("join", "-".join(["a", "b"]) == "a-b")
     expect("replace", "cater".replace("cat", "dog") == "doger")
     expect("find", "cater".find("at") == 1)
@@ -565,6 +573,82 @@ def run_list_answers():
     expect("values names", first == 5 and second == 6 and third == 7)
 
 
+def add_first(items):
+    items.append(items[0])
+    return items[0]
+
+
+def turned(items):
+    items = [items[1], items[0]]
+    return items
+
+
+def run_rebuilt():
+    global area
+    area = "rebuilt"
+    pair = [12, 2]
+    same = pair
+    pair = [pair[1], pair[0]]
+    expect("swap", pair[0] == 2 and pair[1] == 12)
+    expect("swap old", same[0] == 12)
+    pair = [len(pair), pair[-1] + 1, pair[0]]
+    expect("own items", pair[0] == 2 and pair[1] == 13 and pair[2] == 2)
+    pair = [n * 2 for n in pair]
+    expect("own loop", pair[1] == 26 and len(pair) == 3)
+    pair = [n for n in pair if n != 26]
+    expect("own filter", pair[1] == 4 and len(pair) == 2)
+    pair = [7, 8, 9]
+    pair = pair[1:]
+    expect("own slice", pair[0] == 8 and len(pair) == 2)
+    pair = pair[::-1]
+    expect("own reverse", pair[0] == 9 and pair[1] == 8)
+    pair = [pair[1]] * len(pair)
+    expect("own repeat", pair[1] == 8 and len(pair) == 2)
+    kept = [1, 2]
+    expect("input", turned(kept)[0] == 2 and kept[0] == 1)
+    board = [[1, 2], [3, 4]]
+    board = [[board[1][0], board[0][0]], [board[1][1], board[0][1]]]
+    expect("own grid", board[0][0] == 3 and board[0][1] == 1 and board[1][1] == 2)
+    ages = {"a": 1, "b": 2}
+    ages = {"a": ages["b"], "b": ages["a"]}
+    expect("own dict", ages["a"] == 2 and ages["b"] == 1)
+
+
+def run_choices():
+    global area
+    area = "choices"
+    n = 5
+    pick = [n, 1] if n > 3 else [0, 1, 2]
+    expect("written", pick[0] == 5 and len(pick) == 2)
+    pick = [n, 1] if n > 9 else [0, 1, 2]
+    expect("written else", pick[2] == 2 and len(pick) == 3)
+    left = [1]
+    right = [2, 3]
+    side = left if n > 9 else right
+    side.append(4)
+    expect("same list", len(right) == 3 and len(left) == 1)
+    add_first(left if n > 3 else right)
+    expect("as input", len(left) == 2 and len(right) == 3)
+    expect("read", (left if n > 9 else right)[0] == 2)
+    expect("len", len(left if n > 3 else right) == 2)
+    low, high = (1, n) if n > 3 else (n, 1)
+    expect("two names", low == 1 and high == 5)
+    ages = {"a": n} if n > 3 else {"a": 0, "b": 1}
+    expect("dict", ages["a"] == 5 and len(ages) == 1)
+
+
+def run_order():
+    global area
+    area = "order"
+    a = [7, 8]
+    seen = [len(a), add_first(a), len(a)]
+    expect("len first", seen[0] == 2)
+    expect("len last", seen[1] == 7 and seen[2] == 3)
+    expect("sum", len(a) * 10 + add_first(a) == 37)
+    expect("in", int(9 in a) * 10 + add_first(a) == 7)
+    expect("text", str(len(a)) + "-" + str(add_first(a)) == "5-7")
+
+
 def run_list_calls():
     global area
     area = "calls"
@@ -587,6 +671,90 @@ def run_list_calls():
 
 def paint(grid):
     grid[0][1] = 8
+
+
+def times_table(rows, columns):
+    return [[r * c for c in range(columns)] for r in range(rows)]
+
+
+def stairs(count):
+    made = []
+    for r in range(count):
+        row = []
+        for c in range(3):
+            row.append(r + c)
+        made.append(row)
+    return made
+
+
+def add_row(grid, first):
+    grid.append([first, first + 1, first + 2])
+
+
+def grid_total(grid):
+    total = 0
+    for r in range(len(grid)):
+        for c in range(len(grid[0])):
+            total += grid[r][c]
+    return total
+
+
+def run_made_grids():
+    global area, field
+    area = "made grids"
+    zeros = [[0] * 3 for r in range(2)]
+    zeros[1][2] = 5
+    expect("zeros", zeros[0][2] == 0 and zeros[1][2] == 5)
+    expect("zeros len", len(zeros) == 2 and len(zeros[0]) == 3)
+    size = 4
+    count = [[r * size + c for c in range(size)] for r in range(size + 1)]
+    expect("count", count[0][3] == 3 and count[4][1] == 17)
+    expect("count len", len(count) == 5 and len(count[0]) == 4)
+    size = 2
+    count = [[r + c for c in range(size)] for r in range(size)]
+    expect("smaller", len(count) == 2 and len(count[0]) == 2 and count[1][1] == 2)
+    pairs = [[r, r * 2] for r in range(3)]
+    expect("pairs", pairs[2][0] == 2 and pairs[2][1] == 4)
+    even = [[r, 1] for r in range(6) if r % 2 == 0]
+    expect("some rows", len(even) == 3 and even[2][0] == 4)
+    space = [[[x + y + z for x in range(2)] for y in range(3)] for z in range(4)]
+    expect("space", space[3][2][1] == 6 and len(space) == 4 and len(space[0]) == 3 and len(space[0][0]) == 2)
+    mixed = [[7] * 2, [c + 1 for c in range(2)], [8, 9]]
+    expect("mixed", mixed[0][1] == 7 and mixed[1][1] == 2 and mixed[2][0] == 8)
+    first = [1, 2]
+    second = [3, 4]
+    rows = [first, second]
+    expect("rows", rows[0][0] == 1 and rows[1][1] == 4 and len(rows) == 2)
+    table = times_table(3, 5)
+    expect("table", table[2][4] == 8 and len(table) == 3 and len(table[0]) == 5)
+    expect("table len", len(times_table(7, 2)) == 7)
+    turned = [[table[r][c] for r in range(len(table))] for c in range(len(table[0]))]
+    expect("turned", turned[4][2] == 8 and len(turned) == 5 and len(turned[0]) == 3)
+    table = [[table[r][c] + 1 for c in range(5)] for r in range(3)]
+    expect("from itself", table[2][4] == 9 and grid_total(table) == 45)
+    chosen = zeros if len(table) > 5 else times_table(2, 2)
+    expect("chosen", len(chosen) == 2 and len(chosen[0]) == 2 and chosen[1][1] == 1)
+    grown = stairs(4)
+    expect("grown", len(grown) == 4 and grown[3][2] == 5)
+    add_row(grown, 10)
+    expect("one more", len(grown) == 5 and grown[4][1] == 11 and len(grown[0]) == 3)
+    grown = []
+    expect("no rows", len(grown) == 0)
+    grown.append([6, 7])
+    expect("new width", len(grown) == 1 and len(grown[0]) == 2 and grown[0][1] == 7)
+    field = [[0] * 4 for r in range(3)]
+    field[2][3] = 6
+    expect("field", grid_total(field) == 6)
+    field = [[r * c for c in range(4)] for r in range(3)]
+    expect("field again", field[2][3] == 6 and field[1][2] == 2 and field[0][3] == 0)
+    total = 0
+    for n in range(5):
+        part = [[n + c for c in range(3)] for r in range(2)]
+        total += part[1][2]
+    expect("each time", total == 20)
+    printed.clear()
+    printed.append([11, 12])
+    expect("row as text", printed[0] == "11 12")
 
 
 def run_grids():
@@ -1472,7 +1640,11 @@ run_lists()
 run_module_list()
 run_list_calls()
 run_list_answers()
+run_rebuilt()
+run_choices()
+run_order()
 run_grids()
+run_made_grids()
 run_machine()
 run_dicts()
 run_try()

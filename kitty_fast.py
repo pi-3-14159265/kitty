@@ -444,8 +444,8 @@ class Optimizer:
                     writes.add("." + node.attr)
                 if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
                     writes.add("[]")
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    writes.add("[]")
+                if isinstance(node, ast.Call) and (isinstance(node.func, ast.Attribute) or not self._callee(node) and self._calls_out(node)):
+                    writes.add("[]")  # a list method, or a block that can move the sprite
             self.edges[name] = calls
             self.writes[name] = writes
         for stmt in self.stmts:
@@ -840,6 +840,24 @@ class Optimizer:
         stmt = _Swap(swaps).visit(stmt)
         return [*prelude, stmt]
 
+    def _looks_inside(self, node):
+        """This reads a list, a dictionary, or the sprite, so a function that changes one can change the answer."""
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.ctx, ast.Load)
+        if isinstance(node, ast.Call):
+            if getattr(node.func, "id", None) == "len":
+                return not all(isinstance(arg, ast.Constant) for arg in node.args)
+            return self._callee(node) is None and self._calls_out(node)
+        if isinstance(node, ast.Compare):
+            if any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
+                return True
+            return any(
+                isinstance(side, (ast.List, ast.Tuple, ast.Set))
+                or isinstance(side, (ast.Name, ast.Attribute)) and self._maybe_list(side, self.caller)
+                for side in (node.left, *node.comparators)
+            )
+        return False
+
     def _read_too_late(self, stmt, field, call, name):
         """The statement reads a name or an item before this call, and the call can change it."""
         writes = self.writes[name]
@@ -870,7 +888,7 @@ class Optimizer:
                 return True
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and "." + node.attr in writes:
                 return True
-            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and "[]" in writes:
+            if "[]" in writes and self._looks_inside(node):
                 return True
         # x += f() reads x first.
         if isinstance(stmt, ast.AugAssign):
@@ -1299,7 +1317,8 @@ class Plan:
     """
 
     def __init__(self, functions, scripts, declared, receiver=None, strings=(), open_methods=(), list_slot=None, variable_slot=None,
-                 waits_on=(), unknown_vars=()):
+                 waits_on=(), unknown_vars=(), grids=None):
+        self.grids = grids  # comp.py's notes on grids whose rows are not all written out
         self.functions = list(functions)
         self.scripts = list(scripts)
         self.declared = declared
@@ -1467,6 +1486,8 @@ class Plan:
                     self.shapes[(id(scope.fn), name)] = shape
         self.kinds = kinds
         good = {key for key in kinds if self._uses_fit(key, kinds[key], self.shapes[key])}
+        if self.grids is not None:
+            good -= self.grids.grow | self.grids.loose  # their sizes are only known when they run
         # A parameter that always receives the same list is another name for it.
         sources = {}
         for call in self.calls:
@@ -1593,9 +1614,10 @@ class Plan:
             return None, ()
         return kinds.pop(), (shapes.pop() if shapes else ())
 
-    @staticmethod
-    def _shape(node):
-        """() for a flat list, (rows, columns, ...) for a grid written out in full, None for anything else."""
+    def _shape(self, node):
+        """() for a flat list, (rows, columns, ...) for a grid whose sizes are all in the code, None for anything else."""
+        if self.grids is not None and id(node) in self.grids.fixed:
+            return self.grids.fixed[id(node)]
         if not isinstance(node, ast.List):
             return ()
         nested = [isinstance(item, (ast.List, ast.Tuple)) for item in node.elts]
@@ -1603,7 +1625,7 @@ class Plan:
             return () if not any(isinstance(item, ast.Starred) for item in node.elts) else None
         if not all(nested):
             return None
-        inner = {Plan._shape(ast.List(elts=item.elts, ctx=ast.Load())) for item in node.elts}
+        inner = {self._shape(ast.List(elts=item.elts, ctx=ast.Load())) for item in node.elts}
         widths = {len(item.elts) for item in node.elts}
         if len(inner) != 1 or len(widths) != 1 or None in inner:
             return None
@@ -1658,6 +1680,8 @@ class Plan:
                 return kind == "list" and isinstance(above, ast.Assign) and above.value is parent and len(parent.args) == 1
             if isinstance(func, ast.Attribute) and func.attr in {"extend", "update"}:
                 return True
+            if isinstance(func, ast.Attribute) and func.attr == "append" and self.grids is not None:
+                return self.key(func.value, self.where.get(id(node))) in self.grids.grow  # a row is copied in
             if isinstance(func, ast.Attribute) and func.attr == "join":
                 return kind == "list"
             return kind == "list" and node in parent.args and self.list_slot(parent, parent.args.index(node))
@@ -1694,7 +1718,7 @@ class Plan:
             if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list":
                 return flat and len(value.args) == 1 and isinstance(value.args[0], ast.Name)
             if isinstance(value, ast.ListComp):
-                return flat and not isinstance(value.elt, (ast.List, ast.Tuple))
+                return self._shape(value) == tuple(shape) and not (flat and isinstance(value.elt, (ast.List, ast.Tuple)))
             return isinstance(value, ast.List) and self._shape(value) == tuple(shape)
         return False
 

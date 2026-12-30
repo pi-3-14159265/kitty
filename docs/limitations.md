@@ -31,7 +31,7 @@ grids, dictionaries, tuples, and sets.
 These are not ordinary Python objects:
 
 - Lists and dictionaries share references in some forms.
-- Grids must be rectangular.
+- Grids must be rectangular. A row is copied when it goes into a grid.
 - Sets keep unique values.
 - Tuples cannot be changed in place.
 - Slice assignment is not supported.

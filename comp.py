@@ -1364,6 +1364,7 @@ class Target:
         self._classifying = set()
         self._timing = None
         self._early = frozenset()
+        self.grids = _Grids()
         self._changes = {}
         self.plan = None
         self._plan_fn = None
@@ -1393,6 +1394,11 @@ class Target:
                 self._class_statement(stmt, decls)
         runtime = []
         self._walk_init(cls, binding, decls, runtime, set())
+        self.grids = _Grids(
+            cls.method_order, [stmt for stmt, _binding, _cls in runtime],
+            {name: _nesting(value) for name, (value, _node) in decls.items() if isinstance(value, list) and not isinstance(value, UniqueList)},
+            "self",
+        )
         if self.project.fast and cls.alone:
             declared = {name: self._declared(name, value) for name, (value, _node) in decls.items()}
             self._make_plan(cls.method_order, [stmt for stmt, _binding, _cls in runtime], declared)
@@ -1625,9 +1631,10 @@ class Target:
         if self.project.fast:
             stmts = kitty_fast.optimize(stmts, strings=self.project.strings, waits_on=self.project.instances)
         declarations, rest = self._split(stmts)
+        functions = [stmt for stmt in rest if isinstance(stmt, ast.FunctionDef) and not _is_ignored_function(stmt)]
+        scripts = [stmt for stmt in rest if not isinstance(stmt, (ast.FunctionDef, ast.Import, ast.ImportFrom))]
+        self.grids = _Grids(functions, scripts, declared=declarations)
         if self.project.fast:
-            functions = [stmt for stmt in rest if isinstance(stmt, ast.FunctionDef) and not _is_ignored_function(stmt)]
-            scripts = [stmt for stmt in rest if not isinstance(stmt, (ast.FunctionDef, ast.Import, ast.ImportFrom))]
             self._make_plan(functions, scripts, dict(self._declared_by(stmt) for stmt in declarations))
         for stmt in declarations:
             self._declare(stmt)
@@ -1665,6 +1672,7 @@ class Target:
             open_methods=self.project.exposed if self.receiver else (),
             list_slot=lambda call, index: self._slot_kind(call, index) == "list",
             variable_slot=lambda call, index: self._slot_kind(call, index) == "variable",
+            grids=self.grids,
         )
 
     def _slot_kind(self, call, index):
@@ -1738,6 +1746,9 @@ class Target:
                 proc.result_list = self._bind_list(
                     None, f".result {proc.label}", [], False, False, proc.fn, keep_local=True, frame_items=False, ref=True,
                 )
+                depth = self.grids.answer_depth(proc.fn)
+                if depth > 1:
+                    proc.result_list.shape = tuple(0 for _ in range(depth))  # known before the code that calls it is built
             elif proc.yields == "dict":
                 proc.result_dict = self._bind_dict(None, f".result {proc.label}", [], False, False, proc.fn)
             else:
@@ -2225,7 +2236,12 @@ class Target:
             self._error(node, f"{scratch} is already defined")
         ident = self._bind_var(None, f".id {scratch}", 0, shared, show, node, keep_local=keep_local)
         heap = self._ensure_heap("list", node)
+        grows = py_name is not None and (None, py_name) in self.grids.grow and not frozen and not unique
+        if grows and not atoms:
+            shape = (0, 0)
         lst = self._ref_view(scratch, heap["columns"][0], ident, "list", frozen=frozen, unique=unique, shape=shape)
+        if grows:
+            lst.shape = tuple(0 for _ in shape)
         if py_name:
             if py_name in self.symbols:
                 self._error(node, f"{py_name} is already defined")
@@ -2435,7 +2451,14 @@ class Target:
         if dest.shape and src_shape and len(dest.shape) != len(src_shape):
             self._error(node, self._dim_message(dest))
         if src_shape:
-            dest.shape = src_shape
+            self._set_shape(dest, src_shape)
+
+    @staticmethod
+    def _set_shape(lst, shape):
+        """The sizes of a grid. One that is not the same each time the name gets a grid is 0 here, and read when it runs."""
+        if lst.ident is not None and len(lst.shape) == len(shape):
+            shape = tuple(new if new == old else 0 for new, old in zip(shape, lst.shape))
+        lst.shape = tuple(shape)
 
     def _attach_span(self, lst, node):
         starts = self._bind_list(None, f"{lst.name} .start", [], False, False, node, keep_local=True, frame_items=False)
@@ -4179,6 +4202,8 @@ class Target:
             return self._compile_return(stmt)
         if isinstance(stmt, _Keep):
             return self._keep_answer(stmt)
+        if isinstance(stmt, _Do):
+            return stmt.make()
         if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
             return []
         if isinstance(stmt, ast.Expr):
@@ -4970,6 +4995,8 @@ class Target:
             if isinstance(target.slice, ast.Slice):
                 self._error(stmt, "slice assignment is not supported. Build a new list")
             return self._compile_setitem(target, stmt.value)
+        if self._picks_collection(stmt.value):
+            return self._compile_stmts(self._each_choice(stmt.value, lambda part: self._mark(ast.Assign(targets=[target], value=part), stmt), stmt))
         py_name = self._assigned_python_name(target, stmt)
         if isinstance(stmt.value, ast.Lambda):
             symbol = self._lookup(py_name)
@@ -5121,9 +5148,62 @@ class Target:
             self._error(node, "assign a dictionary, or read it with data[key]")
         self._error(node, "this expression has no Scratch block")
 
+    def _picks_collection(self, node):
+        """x if test else y, where x or y is a list or a dictionary."""
+        return isinstance(node, ast.IfExp) and any(self._holds_collection(part) for part in (node.body, node.orelse))
+
+    def _holds_collection(self, node):
+        if isinstance(node, ast.IfExp):
+            return self._picks_collection(node)
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            return isinstance(self._receiver_symbol(node.value), Lst)
+        if isinstance(node, ast.Dict) or _expr_sequence_kind(node) is not None:
+            return True
+        if isinstance(node, ast.Call):
+            proc = self._proc_from_call(node)
+            return isinstance(proc, Proc) and (proc.yields in {"list", "dict"} or bool(proc.returns and proc.return_count > 1))
+        return isinstance(self._receiver_symbol(node), (Lst, Map))
+
+    def _picked_list(self, node):
+        """The list that x if test else y stands for. It is that list, not a copy."""
+        picked = self._hidden_list(node)
+        picked.frozen = picked.unique = True
+
+        def use(value):
+            self.hoist_stack.append([])
+            try:
+                found = self._compile_expr(value)
+                if found.kind != "list":
+                    self._error(node, "give a list on both sides of if and else")
+                self._adopt_shape(picked, found.data, node)
+                picked.frozen, picked.unique = picked.frozen and found.data.frozen, picked.unique and found.data.unique
+                if found.data.ident is not None:
+                    stored = self._alias_ref(picked, found.data, node)
+                else:
+                    stored = [*self._write_shape(picked, found.data.shape, node), *self._copy_list(found.data, picked, node)]
+                return self.hoist_stack[-1] + stored
+            finally:
+                self.hoist_stack.pop()
+
+        def choose(value):
+            if not isinstance(value, ast.IfExp):
+                return use(value)
+            self.hoist_stack.append([])
+            try:
+                test = self._compile_expr(value.test)
+                block = self._if_else(test, choose(value.body), choose(value.orelse), value, keep_else=True)
+                return self.hoist_stack[-1] + [block]
+            finally:
+                self.hoist_stack.pop()
+
+        self._hoist(choose(node))
+        return Value("list", picked)
+
     def _compile_ifexp(self, node):
         if not self.hoist_stack:
             self._error(node, "use this conditional inside a script")
+        if self._picks_collection(node):
+            return self._picked_list(node)
         boolean = self._value_kind(node.body) == "boolean" and self._value_kind(node.orelse) == "boolean"
         number = 1
         while f".v{number}" in self.scratch_vars:
@@ -5332,6 +5412,8 @@ class Target:
             return dimension
         value = self._compile_expr(node)
         if value.kind == "list":
+            if value.data.shape:
+                return self._shape_size(value.data, 0, node, reads=1) if value.data.ident is not None else Value("lit", value.data.shape[0])
             return self._length_of(value.data, owner)
         if value.kind == "dict":
             return self._length_of(value.data.keys, owner)
@@ -5448,7 +5530,34 @@ class Target:
             return self._list_value(symbol, name, call)
         return self._dict_value(symbol, name, call)
 
+    def _append_row(self, lst, value, call):
+        """grid.append([1, 2]) copies the items in and counts one more row."""
+        if lst.frozen:
+            self._error(call, "a tuple cannot be changed")
+        if len(lst.shape) > 2 or self._depth(value) > 1:
+            self._error(call, "append adds one row to a grid with two dimensions")
+        flat = copy.copy(lst)
+        flat.shape = ()
+        lst.shape = (0, 0)
+        heads = self._write_items(flat, value, call)
+        column, ident = self.heaps["list"]["shape"], Value("var", lst.ident)
+        starts, lengths, _owner = column.span
+        more, start = self._pin_value(self._raw_item(starts, ident, call), call)
+        heads.extend(more)
+        rows, width = (self._offset_index(start, Value("lit", number), call) for number in (1, 2))
+        count = self._sum(self._raw_item(column, rows, call), Value("lit", 1), call)
+        rows = self._offset_index(start, Value("lit", 1), call)
+        size = self._combine_numbers(ast.Div(), self._length_of(flat, call), self._raw_item(column, rows, call), call)
+        rows = self._offset_index(start, Value("lit", 1), call)
+        known = self._binary("operator_gt", "text", "OPERAND1", self._raw_item(lengths, ident, call), "OPERAND2", Value("lit", 0), True, call)
+        again = [self._raw_replace(column, rows, count, call), self._raw_replace(column, width, size, call)]
+        first = [self._span_call(column, "add", [ident, size], call) for size in (Value("lit", 1), self._length_of(flat, call))]
+        return [*heads, self._if_else(known, again, first, call)]
+
     def _list_statement(self, lst, name, call):
+        if name == "append" and len(call.args) == 1 and not call.keywords and not lst.unique and self._depth(call.args[0]) > 0:
+            if lst.ident is not None:  # a list made with scratch=True holds the row as text
+                return self._append_row(lst, call.args[0], call)
         self._flat_list(lst, call)
         self._no_keywords(call)
         if lst.frozen:
@@ -6686,6 +6795,8 @@ class Target:
                 self.current_proc.owned.append(symbol)
         if not isinstance(symbol, Map):
             self._error(stmt, f"{name} is not a dictionary")
+        if self._reads_symbol(node, symbol):
+            self._early = self._early | {id(item) for item in (*node.keys, *node.values)}
         if symbol.ident is not None:
             heads = self._materialize_reuse(symbol, stmt)
         else:
@@ -6879,7 +6990,7 @@ class Target:
     def _bindings(self, stmts, owner):
         """What each name set in these statements holds, and the names marked global and nonlocal."""
         payload = self._call_payload(owner, set()) if isinstance(owner, ast.FunctionDef) else None
-        return _scan_bindings(stmts, self._list_names(), payload)
+        return _scan_bindings(stmts, self._list_names(owner if isinstance(owner, ast.FunctionDef) else None), payload)
 
     def _prepare_locals(self, stmts, qual, params, owner):
         assigned, explicit, nonlocals = self._bindings(stmts, owner)
@@ -6902,6 +7013,8 @@ class Target:
                 frame[param.name] = self.symbols[param.alias]
             elif carries == "list":
                 rank = _grid_rank(owner, param.name) if isinstance(owner, (ast.FunctionDef, ast.Lambda)) else 0
+                if (id(owner), param.name) in self.grids.grow:
+                    rank = max(rank, 2)
                 param.grid_rank = rank
                 frame[param.name] = self._bind_ref_list(
                     None, f"{qual} {param.name}", [], False, False, owner, keep_local=True,
@@ -6953,6 +7066,8 @@ class Target:
                     None, scratch, [], False, False, owner,
                     frozen=kind == "tuple", unique=kind == "set", keep_local=True, ref=True,
                 )
+                if kind == "list" and (id(owner), name) in self.grids.grow:
+                    frame[name].shape = (0, 0)
                 if self.current_proc is not None and frame[name].ident is not None:
                     self.current_proc.owned.append(frame[name])
         # A parameter used from a nested function has to be a real variable.
@@ -7698,6 +7813,8 @@ class Target:
                 for name, var in zip(names, outputs):
                     heads.extend(self._assign_existing(name, Value("var", var), stmt))
                 return heads
+        if isinstance(value, ast.IfExp):
+            return self._compile_stmts(self._each_choice(value, lambda part: self._mark(ast.Assign(targets=[target], value=part), stmt), stmt))
         if isinstance(value, (ast.Tuple, ast.List)):
             if len(value.elts) != len(names):
                 self._error(stmt, "unpack the same number of names and values")
@@ -7859,14 +7976,38 @@ class Target:
             self._error(stmt, f"{name} is a tuple. Assign another tuple")
         if symbol.unique and kind not in {None, "set"}:
             self._error(stmt, f"{name} is a set. Assign another set")
+        if self._reads_symbol(value, symbol):
+            items = _written_items(value)
+            if self._made_rows(value) or items is None and _filled_in_steps(value):
+                return self._rebuild_list(symbol, value, stmt)
+            self._early = self._early | {id(item) for item in items or ()}
         if symbol.ident is not None:
             return [*self._materialize_reuse(symbol, stmt), *self._write_items(symbol, value, stmt)]
         return [self._delete_all_items(symbol), *self._write_items(symbol, value, stmt)]
 
+    def _reads_symbol(self, value, symbol):
+        """This new value reads the list or dictionary that it replaces, as in items = items[1:]."""
+        loops = any(isinstance(node, (ast.ListComp, ast.SetComp)) for node in ast.walk(value))
+        for node in ast.walk(value):
+            if isinstance(node, (ast.Name, ast.Attribute)) and self._receiver_symbol(node) is symbol:
+                return True
+            if loops and isinstance(node, ast.Call) and self._changes_things(node):
+                return True  # a function that runs for each item may read it
+        return False
+
+    def _rebuild_list(self, symbol, value, stmt):
+        """Fill a new list while the old one can still be read, then put it in place of the old one."""
+        built = self._hidden_list(stmt, unique=symbol.unique)
+        heads = self._write_items(built, value, stmt)
+        self._adopt_shape(symbol, built, stmt)
+        if symbol.ident is not None:
+            return [*heads, *self._alias_ref(symbol, built, stmt)]
+        return [*heads, self._delete_all_items(symbol), *self._copy_list(built, symbol, stmt)]
+
     def _parse_grid(self, node):
         if not isinstance(node, (ast.List, ast.Tuple)):
             return None
-        if not node.elts or not isinstance(node.elts[0], (ast.List, ast.Tuple)):
+        if not node.elts or not isinstance(node.elts[0], (ast.List, ast.Tuple)) or self._made_rows(node):
             return None
         try:
             shape = _ast_grid_shape(node)
@@ -7875,17 +8016,126 @@ class Target:
             self._error(node, str(exc))
         return shape, atoms
 
+    def _depth(self, node, bound=frozenset()):
+        """0 for one item, 1 for a list, 2 for a grid. bound holds the names of the loops around it."""
+        if isinstance(node, ast.ListComp):
+            return 1 + self._depth(node.elt, bound | {name for gen in node.generators for name in _target_names(gen.target)})
+        if isinstance(node, (ast.List, ast.Tuple)):
+            depths = {self._depth(item, bound) for item in node.elts} or {0}
+            if len(depths) > 1:
+                self._error(node, "a list cannot mix single items and nested lists")
+            return 1 + depths.pop()
+        repeated = _repeated_list(node)
+        if repeated is not None:
+            if self._depth(repeated[0], bound) > 1:
+                self._error(node, "every row would be the same list. Write [[0] * 8 for _ in range(8)]")
+            return 1
+        if isinstance(node, ast.IfExp):
+            return max(self._depth(node.body, bound), self._depth(node.orelse, bound))
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            symbol = None if getattr(node, "id", None) in bound else self._receiver_symbol(node)
+            return len(symbol.shape) or 1 if isinstance(symbol, Lst) else 0
+        if isinstance(node, (ast.Call, ast.Subscript)) and self._holds_collection(node):
+            made = self._proc_from_call(node) if isinstance(node, ast.Call) else None
+            return len(getattr(getattr(made, "result_list", None), "shape", ())) or 1
+        return 0
+
+    def _made_rows(self, node):
+        """A grid with a row that is not simply written out, as in [[0] * 3 for r in range(2)] or [first, second]."""
+        if isinstance(node, ast.ListComp):
+            return self._depth(node) > 1
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            return _repeated_list(node) is not None and self._depth(node) > 1
+        return any(
+            self._made_rows(item) if isinstance(item, (ast.List, ast.Tuple)) else self._depth(item) > 0
+            for item in node.elts if not isinstance(item, ast.Starred)
+        )
+
+    def _write_grid(self, lst, node, owner):
+        """Fill a grid whose rows come from loops, repeats, or other lists. The items go in one after the other."""
+        rank = self._depth(node)
+        if lst.shape and len(lst.shape) != rank:
+            self._error(node, self._dim_message(lst))
+        sizes = self._grid_sizes(node, rank)
+        if lst.ident is None and (None in sizes or tuple(sizes) != tuple(lst.shape or sizes)):
+            self._error(node, f"{lst.name} keeps the size it was declared with")
+        flat = copy.copy(lst)
+        flat.shape = ()
+        counts = [None if size is not None else self._hidden_var(node) for size in sizes[:-1]]
+        heads = [self._store_value(count, Value("lit", 0), node) for count in counts if count is not None]
+        heads.extend(self._fill_grid(flat, node, counts, owner))
+        self._set_shape(lst, tuple(size or 0 for size in sizes))
+        if lst.ident is None:
+            return heads
+        column = self.heaps["list"]["shape"]
+        made = None  # how many there are in all, one dimension up
+        for size, count in zip(sizes, [*counts, None]):
+            here = Value("lit", size) if size is not None else None
+            total = Value("var", count) if count is not None else None
+            if here is None:
+                total = total or self._length_of(flat)
+                here = total if made is None else self._combine_numbers(ast.Div(), total, made, node)
+            heads.append(self._span_call(column, "add", [Value("var", lst.ident), here], node))
+            made = total or (here if made is None else self._combine_numbers(ast.Mult(), made, here, node))
+        return heads
+
+    def _fill_grid(self, flat, node, counts, owner):
+        """The blocks that add every item of node. counts has a variable, or None, for each dimension except the last."""
+        if not counts:
+            return self._write_items(flat, node, owner)
+
+        def child(item):
+            heads = self._fill_grid(flat, item, counts[1:], owner)
+            if counts[0] is not None:
+                heads.append(self._store_value(counts[0], self._sum(Value("var", counts[0]), Value("lit", 1), node), node))
+            return heads
+
+        if isinstance(node, ast.ListComp):
+            return self._comp_loop(node, [self._mark(_Do(lambda: child(node.elt)), node)])
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return [block for item in node.elts for block in child(item)]
+        self._error(node, "write this grid out with loops, as in [[[0] * 2 for y in range(3)] for z in range(4)]")
+
+    def _grid_sizes(self, node, rank):
+        """The size along each dimension, or None for one that is counted while the grid fills."""
+        found = [set() for _ in range(rank)]
+
+        def look(part, depth, loops):
+            if _size_varies(part, loops):
+                if isinstance(part, ast.ListComp) and not _plain_call(part.generators[0].iter, "range"):
+                    self._error(part, "count with range in this loop, as in for c in range(len(grid[0]))")
+                self._error(part, "every row of a grid has the same length")
+            found[depth].add(_written_count(part))
+            if depth + 1 == rank:
+                return
+            if isinstance(part, ast.ListComp):
+                look(part.elt, depth + 1, loops | {name for gen in part.generators for name in _target_names(gen.target)})
+            elif isinstance(part, (ast.List, ast.Tuple)):
+                for item in part.elts:
+                    look(item, depth + 1, loops)
+
+        look(node, 0, frozenset())
+        if any(len(sizes - {None}) > 1 for sizes in found):
+            self._error(node, "higher-dimensional lists must be rectangular")
+        return [next(iter(sizes)) if len(sizes) == 1 else None for sizes in found]
+
     def _write_items(self, lst, node, owner):
         grid = self._parse_grid(node)
         if grid is not None:
             shape, atoms = grid
             if lst.shape and len(lst.shape) != len(shape):
                 self._error(node, self._dim_message(lst))
-            lst.shape = shape
+            self._set_shape(lst, shape)
             heads = self._write_shape(lst, shape, owner)
             for atom in atoms:
                 heads.append(self._add_item(lst, self._compile_expr(atom), owner))
             return heads
+        if self._made_rows(node):
+            return self._write_grid(lst, node, owner)
+        if lst.shape and lst.ident is not None and isinstance(node, ast.List) and not node.elts:
+            return [self._span_call(self.heaps["list"]["shape"], "add", [Value("var", lst.ident), Value("lit", 0)], owner) for _ in lst.shape]
+        if lst.shape and self._depth(node) == 1:
+            self._error(node, self._dim_message(lst))
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             heads = []
             for elt in node.elts:
@@ -7959,23 +8209,27 @@ class Target:
         return Value("list", dest)
 
     def _comp_into(self, dest, node):
+        if not dest.unique and self._made_rows(node):
+            return self._write_grid(dest, node, node)
+        call = ast.Call(
+            func=self._mark(ast.Attribute(value=self._name(".", node), attr="add" if dest.unique else "append", ctx=ast.Load()), node),
+            args=[node.elt],
+            keywords=[],
+        )
+        return self._comp_loop(node, [self._mark(ast.Expr(value=self._mark(call, node)), node)], dest)
+
+    def _comp_loop(self, node, body, dest=None):
+        """Run these statements for each value of a comprehension."""
         if len(node.generators) != 1:
             self._error(node, "a comprehension has one for")
         gen = node.generators[0]
         if getattr(gen, "is_async", False):
             self._error(node, "a comprehension has one for")
-        frame = {".": dest}
+        frame = {} if dest is None else {".": dest}
         for name in _target_names(gen.target):
             frame[name] = self._hidden_var(node)
         self.scope.append(frame)
         try:
-            attr = "add" if dest.unique else "append"
-            call = ast.Call(
-                func=self._mark(ast.Attribute(value=self._name(".", node), attr=attr, ctx=ast.Load()), node),
-                args=[node.elt],
-                keywords=[],
-            )
-            body = [self._mark(ast.Expr(value=self._mark(call, node)), node)]
             test = None
             for cond in gen.ifs:
                 test = cond if test is None else self._mark(ast.BoolOp(op=ast.And(), values=[test, cond]), node)
@@ -8237,23 +8491,30 @@ class Target:
         ]
         return self._binary("operator_equals", "text", "OPERAND1", Value("var", match), "OPERAND2", Value("lit", 1), True, node), heads
 
+    def _is_space(self, text, index, node):
+        """This letter is a space, a tab, or a new line."""
+        found = None
+        for blank in (" ", "\n", "\t"):
+            same = self._binary("operator_equals", "text", "OPERAND1", self._letter_at(text, Value("var", index), node), "OPERAND2", Value("lit", blank), True, node)
+            found = same if found is None else self._boolean_pair("operator_or", found, same, node)
+        return found
+
     def _split_text(self, text, sep, node):
-        if not sep:
-            sep = " "
         if not self.hoist_stack:
             self._error(node, "use this inside a script")
         dest = self._hidden_list(node)
         word = self._hidden_var(node, "")
         index = self._hidden_var(node, 1)
-        length = self._text_length(text, node)
-        heads, length = self._pin_value(length, node)
+        heads, text = self._pin_value(text, node)  # every letter is read from it
+        more, length = self._pin_value(self._text_length(text, node), node)
+        heads.extend(more)
         heads.append(self._delete_all_items(dest))
         heads.append(self._store_value(word, Value("lit", ""), node))
         heads.append(self._store_value(index, Value("lit", 1), node))
         limit = self._binary("operator_add", "number", "NUM1", length, "NUM2", Value("lit", 1), False, node)
         letter = self._letter_at(text, Value("var", index), node)
         if sep is None:
-            space = self._binary("operator_equals", "text", "OPERAND1", letter, "OPERAND2", Value("lit", " "), True, node)
+            space = self._is_space(text, index, node)
             nonempty = self._binary("operator_gt", "text", "OPERAND1", self._text_length(Value("var", word), node), "OPERAND2", Value("lit", 0), True, node)
             yes = [
                 self._if_else(nonempty, [self._add_item(dest, Value("var", word), node)], [], node),
@@ -8458,6 +8719,14 @@ def _mutation(**fields):
         else:
             mutation[key] = value
     return mutation
+
+
+class _Do(ast.stmt):
+    """A place in a loop for blocks that this file makes itself."""
+
+    def __init__(self, make):
+        super().__init__()
+        self.make = make
 
 
 class _Keep(ast.stmt):
@@ -8795,6 +9064,200 @@ def _root_name(node):
     return None
 
 
+def _nesting(items):
+    """1 for a list of single items, 2 for a grid."""
+    return 1 + _nesting(items[0]) if isinstance(items, list) and items else int(isinstance(items, list))
+
+
+class _Grids:
+    """The names that hold grids whose rows are not all written out. A name is (id of its function or None, name)."""
+
+    def __init__(self, functions=(), scripts=(), lists=(), receiver=None, declared=()):
+        """declared holds the statements above the scripts, and lists the depth of each list that a sprite class declares."""
+        self.receiver = receiver
+        self.grow = set()  # rows are added to these: grid.append([0, 0])
+        self.loose = set()  # these get a grid whose sizes are only known when it runs
+        self.fixed = {}  # id of a value: its sizes, for a grid from loops that is always the same size
+        self.lists = {(None, name) for name in lists}
+        self.ranks = {(None, name): rank for name, rank in dict(lists).items()}  # how deep the list in a name goes
+        self.functions = {}  # name: the function, for calls
+        self.chains = {}  # id of a function: the functions around it, itself first
+        self.locals = {}
+        self.stores, self.appends, self.calls = [], [], []
+        self.raw = set()  # lists made with kitty.list(..., scratch=True)
+        for stmt in declared:
+            self._read(stmt, ())
+        self.declared = len(self.stores)
+        for fn in functions:
+            self.functions[fn.name] = fn
+        for fn in functions:
+            self._enter(fn, ())
+        for stmt in scripts:
+            self._read(stmt, ())
+        self._settle()
+
+    def _enter(self, fn, around):
+        chain = self.chains[id(fn)] = (fn, *around)
+        inputs = [arg.arg for arg in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]]
+        names, outside = set(inputs), set()
+        for node in kitty_fast._own_nodes(fn.body):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                outside.update(node.names)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+        self.locals[id(fn)] = names - outside
+        for name in inputs:
+            if _carried_kind(fn, name) == "list":
+                self.lists.add((id(fn), name))
+                self.ranks[(id(fn), name)] = _grid_rank(fn, name) or 1
+        for stmt in fn.body:
+            self._read(stmt, chain)
+
+    def _read(self, node, chain):
+        if isinstance(node, ast.FunctionDef):
+            self.functions.setdefault(node.name, node)
+            self._enter(node, chain)
+            return
+        if isinstance(node, (ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], (ast.Name, ast.Attribute)):
+            value = node.value
+            if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.func.attr == "list" and value.args:
+                if any(item.arg == "scratch" and _constant(item.value) for item in value.keywords):
+                    self.raw.add(self.key(node.targets[0], chain))
+                value = value.args[-1]  # kitty.list("grid", [[0, 0], [0, 0]])
+            self.stores.append((self.key(node.targets[0], chain), value, chain))
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "append" and len(node.args) == 1:
+                self.appends.append((self.key(node.func.value, chain), node.args[0], chain))
+            self.calls.append((node, chain))
+        for child in ast.iter_child_nodes(node):
+            self._read(child, chain)
+
+    def key(self, node, chain):
+        if isinstance(node, ast.Attribute):
+            return (None, node.attr) if self.receiver and getattr(node.value, "id", None) == self.receiver else None
+        if not isinstance(node, ast.Name):
+            return None
+        return next(((id(fn), node.id) for fn in chain if node.id in self.locals[id(fn)]), (None, node.id))
+
+    def called(self, node):
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            return self.functions.get(func.attr) if self.receiver and getattr(func.value, "id", None) == self.receiver else None
+        return self.functions.get(getattr(func, "id", None)) if self.receiver is None else None
+
+    def holds_list(self, node, chain, seen=()):
+        """This value is a list."""
+        if isinstance(node, ast.IfExp):
+            return self.holds_list(node.body, chain, seen) or self.holds_list(node.orelse, chain, seen)
+        kind = _expr_sequence_kind(node)
+        if kind == "slice":
+            return self.holds_list(node.value, chain, seen)
+        if kind is not None:
+            return kind != "set"
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            return self.key(node, chain) in self.lists
+        if isinstance(node, ast.Call):
+            return any(self.holds_list(value, inside, seen) for value, inside, seen in self.answers(node, seen))
+        return False
+
+    def answers(self, call, seen=()):
+        fn = self.called(call)
+        if fn is None or id(fn) in seen or id(fn) not in self.chains:
+            return []
+        return [
+            (node.value, self.chains[id(fn)], (*seen, id(fn))) for node in kitty_fast._own_nodes(fn.body)
+            if isinstance(node, ast.Return) and node.value is not None and not _several(node.value)
+        ]
+
+    def _loose_rows(self, node, chain):
+        items = [node.elt] if isinstance(node, ast.ListComp) else node.elts if isinstance(node, (ast.List, ast.Tuple)) else []
+        if isinstance(node, ast.ListComp):
+            return self.holds_list(node.elt, chain)
+        return any(self._loose_rows(item, chain) if isinstance(item, (ast.List, ast.Tuple)) else self.holds_list(item, chain) for item in items)
+
+    def sizes(self, node, chain):
+        """The size along each dimension when the code shows all of them, or None."""
+        count = _written_count(node)
+        if count is None:
+            return None
+        items = [node.elt] if isinstance(node, ast.ListComp) else node.elts if isinstance(node, (ast.List, ast.Tuple)) else []
+        rows = [self.holds_list(item, chain) for item in items]
+        if not any(rows):
+            return (count,)
+        inner = {self.sizes(item, chain) for item in items}
+        return (count, *inner.pop()) if all(rows) and len(inner) == 1 and None not in inner else None
+
+    def _settle(self):
+        while True:
+            before = len(self.lists), len(self.grow)
+            for key, value, chain in self.stores:
+                if key is None:
+                    continue
+                if self.holds_list(value, chain):
+                    self.lists.add(key)
+                if isinstance(value, (ast.Name, ast.Attribute)):
+                    other = self.key(value, chain)
+                    if other in self.lists and {key, other} & self.grow:
+                        self.grow |= {key, other}
+                elif isinstance(value, ast.Call) and any(
+                    self.key(answer, inside) in self.grow for answer, inside, _seen in self.answers(value)
+                ):
+                    self.grow.add(key)
+            for key, value, chain in self.appends:
+                if key is not None and key not in self.raw and self.holds_list(value, chain):
+                    self.grow.add(key)
+            for call, chain in self.calls:
+                fn = self.called(call)
+                if fn is None:
+                    continue
+                inputs = [arg.arg for arg in [*fn.args.posonlyargs, *fn.args.args]][1 if self.receiver and isinstance(call.func, ast.Attribute) else 0:]
+                given = [*zip(inputs, call.args), *((item.arg, item.value) for item in call.keywords)]
+                self.grow |= {self.key(value, chain) for name, value in given if (id(fn), name) in self.grow} - {None}
+            if before == (len(self.lists), len(self.grow)):
+                break
+        for key, value, chain in self.stores[self.declared:]:
+            if key is not None and self._loose_rows(value, chain):
+                shape = self.sizes(value, chain)
+                if shape:
+                    self.fixed[id(value)] = shape
+                else:
+                    self.loose.add(key)
+        for key in self.grow:
+            self.ranks[key] = max(self.ranks.get(key, 0), 2)
+        for _turn in range(4):  # a name can get its grid from another name
+            for key, value, chain in self.stores:
+                if key is not None:
+                    self.ranks[key] = max(self.ranks.get(key, 0), self.depth(value, chain))
+
+    def depth(self, node, chain, seen=(), loops=frozenset()):
+        """0 for one item or an unknown value, 1 for a list, 2 for a grid."""
+        if isinstance(node, ast.IfExp):
+            return max(self.depth(node.body, chain, seen, loops), self.depth(node.orelse, chain, seen, loops))
+        if isinstance(node, ast.ListComp):
+            names = {name for gen in node.generators for name in _target_names(gen.target)}
+            return 1 + self.depth(node.elt, chain, seen, loops | names)
+        if isinstance(node, (ast.List, ast.Tuple)):
+            return 1 + max((self.depth(item, chain, seen, loops) for item in node.elts), default=0)
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            key = None if getattr(node, "id", None) in loops else self.key(node, chain)
+            return self.ranks.get(key, 1 if key in self.lists else 0)
+        if isinstance(node, ast.Call) and self.called(node) is not None:
+            return max((self.depth(value, inside, seen) for value, inside, seen in self.answers(node, seen)), default=0)
+        return 1 if self.holds_list(node, chain) else 0
+
+    def answer_depth(self, fn):
+        """How deep the list goes that this function gives back."""
+        if id(fn) not in self.chains:
+            return 0
+        chain = self.chains[id(fn)]
+        return max((
+            self.depth(node.value, chain, (id(fn),)) for node in kitty_fast._own_nodes(fn.body)
+            if isinstance(node, ast.Return) and node.value is not None and not _several(node.value)
+        ), default=0)
+
+
 def _carried_kind(fn, name):
     """A parameter that is used as a list or dictionary carries that object's id."""
     kind = None
@@ -8889,6 +9352,9 @@ def _scan_bindings(stmts, list_names, payload=None):
                 return found
         if value is None:
             return "var"
+        if isinstance(value, ast.IfExp):
+            kinds = [kind for kind in (resolve(value.body), resolve(value.orelse)) if kind is not None]
+            return _merge_kind(kinds[0], kinds[-1]) if kinds else None
         if isinstance(value, ast.Name):
             kind = assigned.get(value.id)
             if kind in {"list", "tuple", "set", "dict"}:
@@ -9301,6 +9767,108 @@ def _repeated_list(node):
             if isinstance(items, ast.List) and not isinstance(count, ast.List):
                 return items, count
     return None
+
+
+def _filled_in_steps(node):
+    """A loop, a slice, or list(...) reads its source while the new list fills up. Any other call is done before that."""
+    if isinstance(node, ast.Call):
+        return any(_plain_call(node, name) for name in ("list", "tuple", "set"))
+    return isinstance(node, (ast.ListComp, ast.SetComp)) or _expr_sequence_kind(node) == "slice"
+
+
+def _written_count(node):
+    """How many items a list has, when the code shows it. None otherwise."""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return len(node.elts) or None
+    repeated = _repeated_list(node)
+    if repeated is not None:
+        times = _constant(repeated[1])
+        return len(repeated[0].elts) * times or None if type(times) is int and times > 0 else None
+    if isinstance(node, ast.ListComp) and len(node.generators) == 1 and not node.generators[0].ifs:
+        source = node.generators[0].iter
+        if _plain_call(source, "range") and 0 < len(source.args) < 4:
+            ends = [_constant(arg) for arg in source.args]
+            if all(type(end) is int for end in ends) and ends[2:] != [0]:
+                return len(range(*ends)) or None
+    return None
+
+
+def _size_varies(node, loops):
+    """The number of items changes with a loop around this list, as in [[0] * r for r in range(3)]."""
+    def reads(*parts):
+        return any(isinstance(item, ast.Name) and item.id in loops for part in parts for item in ast.walk(part))
+
+    def differs(parts, count):
+        """Work the count out for a few values of the loops. One that cannot be worked out counts as different."""
+        found = set()
+        for turn in range(5):
+            values = _Samples(loops, turn)
+            try:
+                found.add(count(*(_worked_out(part, values) for part in parts)))
+            except (ValueError, ArithmeticError, TypeError):
+                return True
+        return len(found) > 1
+
+    repeated = _repeated_list(node)
+    if repeated is not None:
+        return reads(repeated[1]) and differs([repeated[1]], lambda times: times)
+    if not isinstance(node, ast.ListComp):
+        return False
+    for gen in node.generators:
+        if reads(*gen.ifs):
+            return True
+        if reads(gen.iter):
+            if not _plain_call(gen.iter, "range") or differs(gen.iter.args, lambda *ends: len(range(*ends))):
+                return True
+    return False
+
+
+class _Samples(dict):
+    """A number for every name. Only the names of the loops change from one turn to the next."""
+
+    def __init__(self, loops, turn):
+        super().__init__()
+        self.loops = loops
+        self.turn = turn
+
+    def __missing__(self, name):
+        self[name] = 17 + 5 * len(self) + (self.turn * (3 + len(self)) if name in self.loops else 0)
+        return self[name]
+
+
+def _worked_out(node, values):
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if isinstance(node, ast.Name):
+        return values[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return -_worked_out(node.operand, values)
+    if isinstance(node, ast.BinOp):
+        left, right = _worked_out(node.left, values), _worked_out(node.right, values)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.FloorDiv):
+            return left // right
+        if isinstance(node.op, ast.Mod):
+            return left % right
+    raise ValueError("not a sum of numbers and names")
+
+
+def _written_items(node):
+    """Everything to work out in [a, b], [[a, b], [c, d]], or [a] * n. None for a value that is not written out."""
+    repeated = _repeated_list(node)
+    if repeated is not None:
+        return [*_written_items(repeated[0]), repeated[1]]
+    if not isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return None
+    found = []
+    for item in node.elts:
+        found.extend(_written_items(item) if isinstance(item, (ast.List, ast.Tuple)) else [item])
+    return found
 
 
 def _repeated_rows(node):

@@ -115,6 +115,36 @@ REJECTS = [
         "grid = [[1, 2], [3, 4]]\ngrid = [[[1], [2]], [[3], [4]]]\n",
     ),
     (
+        "rows of different lengths",
+        "every row of a grid has the same length",
+        "def build(n):\n    grid = [[0] * r for r in range(n)]\n",
+    ),
+    (
+        "rows made different",
+        "every row of a grid has the same length",
+        "def build(n):\n    grid = [[c for c in range(4) if c > r] for r in range(n)]\n",
+    ),
+    (
+        "rows written different",
+        "rectangular",
+        "def build():\n    grid = [[0] * 2, [0] * 3]\n",
+    ),
+    (
+        "same row again",
+        "every row would be the same list",
+        "def build(n):\n    grid = [[0] * 3] * n\n",
+    ),
+    (
+        "list in a grid name",
+        "dimensions",
+        "def build():\n    grid = [[0] * 3 for r in range(2)]\n    grid = [1, 2]\n",
+    ),
+    (
+        "item in a grid",
+        "dimensions",
+        "def build():\n    grid = [[0] * 3 for r in range(2)]\n    grid.append(5)\n",
+    ),
+    (
         "grid param",
         "dimensions",
         "def paint(grid):\n    grid[0][1] = 8\n\nitems = [1, 2, 3, 4]\npaint(items)\n",
