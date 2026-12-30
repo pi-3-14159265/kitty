@@ -499,6 +499,72 @@ def build(n):
     return items
 
 
+def two_items(n):
+    return [n, n + 1]
+
+
+def longer(n):
+    if n > 3:
+        return [n, 1, 2]
+    made = [n]
+    return made
+
+
+def later_pair(n):
+    return two_items(n + 1)
+
+
+def either(n):
+    return [n, 1] if n > 3 else [0, 1, n]
+
+
+def rows(n):
+    return [[n, 2], [3, 4], [5, 6]]
+
+
+def swapped(items):
+    return [items[1], items[0]]
+
+
+def three_values(n):
+    return n, n + 1, n + 2
+
+
+def run_list_answers():
+    global area
+    area = "answers"
+    got = two_items(12)
+    other = two_items(20)
+    expect("item 0", got[0] == 12)
+    expect("item 1", got[1] == 13)
+    expect("len", len(got) == 2)
+    got.append(9)
+    expect("append", len(got) == 3)
+    expect("own list", other[0] == 20 and len(other) == 2)
+    a, b = two_items(30)
+    expect("two names", a == 30 and b == 31)
+    expect("read at once", two_items(40)[1] == 41)
+    more = longer(12)
+    less = longer(2)
+    expect("longer", more[0] == 12 and len(more) == 3)
+    expect("shorter", less[0] == 2 and len(less) == 1)
+    sent = later_pair(12)
+    expect("passed on", sent[0] == 13 and len(sent) == 2)
+    big = either(12)
+    small = either(2)
+    expect("if else", big[0] == 12 and len(big) == 2)
+    expect("if else 2", small[2] == 2 and len(small) == 3)
+    table = rows(12)
+    expect("grid", table[0][0] == 12 and table[2][1] == 6 and len(table) == 3)
+    turned = swapped(swapped(two_items(50)))
+    expect("list in", turned[0] == 50 and turned[1] == 51)
+    values = three_values(12)
+    expect("values", values[0] == 12 and values[2] == 14)
+    expect("values len", len(values) == 3)
+    first, second, third = three_values(5)
+    expect("values names", first == 5 and second == 6 and third == 7)
+
+
 def run_list_calls():
     global area
     area = "calls"
@@ -1405,6 +1471,7 @@ run_conversions()
 run_lists()
 run_module_list()
 run_list_calls()
+run_list_answers()
 run_grids()
 run_machine()
 run_dicts()

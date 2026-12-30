@@ -1116,6 +1116,11 @@ def _split_params(fn, path, as_method):
     return pairs, star, kw, kwonly
 
 
+def _several(node):
+    """return a, b gives back two answers. return [a, b] gives back one list."""
+    return isinstance(node, ast.Tuple) and len(node.elts) > 1
+
+
 def _single_return_exprs(fn):
     found = []
 
@@ -1124,7 +1129,7 @@ def _single_return_exprs(fn):
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 continue
             if isinstance(stmt, ast.Return) and stmt.value is not None:
-                if isinstance(stmt.value, (ast.Tuple, ast.List)):
+                if _several(stmt.value):
                     return True
                 found.append(stmt.value)
             for body in _flow_bodies(stmt):
@@ -1145,10 +1150,7 @@ def _return_widths(fn):
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
                 continue
             if isinstance(stmt, ast.Return) and stmt.value is not None:
-                if isinstance(stmt.value, (ast.Tuple, ast.List)):
-                    widths.append(len(stmt.value.elts))
-                else:
-                    widths.append(1)
+                widths.append(len(stmt.value.elts) if _several(stmt.value) else 1)
             for body in _flow_bodies(stmt):
                 walk(body)
 
@@ -1769,9 +1771,12 @@ class Target:
         return kind if kind in {"list", "dict"} else None
 
     def _expr_payload(self, node, fn, seen):
-        if isinstance(node, ast.Name):
-            assigned, _explicit, _nonlocals = _scan_bindings(list(fn.body), set(), self._call_payload(fn, seen))
-            kind = assigned.get(node.id)
+        if isinstance(node, ast.Name) or (isinstance(node, ast.Attribute) and self._attr_owner(node.value) == "self"):
+            known, kind = self._list_names(fn), None
+            if isinstance(node, ast.Name):
+                assigned, _explicit, _nonlocals = _scan_bindings(list(fn.body), known, self._call_payload(fn, seen))
+                kind = assigned.get(node.id)
+            kind = kind or known.get(getattr(node, "id", None) or node.attr)
             if kind in {"list", "tuple", "set"}:
                 return "list"
             if kind == "dict":
@@ -1779,18 +1784,40 @@ class Target:
             return "number"
         if isinstance(node, ast.Dict):
             return "dict"
-        if isinstance(node, (ast.ListComp, ast.SetComp)):
+        if isinstance(node, ast.IfExp):
+            kinds = [self._expr_payload(part, fn, seen) for part in (node.body, node.orelse)]
+            return next((kind for kind in kinds if kind in {"list", "dict"}), kinds[0])
+        if _expr_sequence_kind(node) is not None:
             return "list"
-        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
-            return "list"
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in {"list", "tuple", "set"} and not node.keywords:
-                return "list"
-            callee = self._find_fn(node.func.id, fn)
-            if callee is None or callee in seen:
+        if isinstance(node, ast.Call):
+            callee = self._function_behind(node.func, fn)
+            if callee in seen:
                 return None
-            return self._payload_kind(callee, seen) or "number"
+            if callee is not None:
+                return "list" if max(_return_widths(callee), default=1) > 1 else self._payload_kind(callee, seen) or "number"
         return "number"
+
+    def _function_behind(self, func, owner):
+        """The function that f() or self.f() runs, or None."""
+        if isinstance(func, ast.Name):
+            return self._find_fn(func.id, owner)
+        if isinstance(func, ast.Attribute) and self._attr_owner(func.value) == "self":
+            return self._find_fn(func.attr, owner)
+        return None
+
+    def _list_names(self, fn=None):
+        """The sprite's lists and dictionaries, and the ones that a function takes as inputs."""
+        names = {
+            name: "dict" if isinstance(symbol, Map) else "list"
+            for name, symbol in self.symbols.items() if isinstance(symbol, (Lst, Map))
+        }
+        if fn is not None:
+            for arg in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]:
+                kind = _carried_kind(fn, arg.arg) if isinstance(fn, ast.FunctionDef) else None
+                names.pop(arg.arg, None)
+                if kind is not None:
+                    names[arg.arg] = kind
+        return names
 
     def _call_payload(self, fn, seen):
         def payload(value):
@@ -1802,10 +1829,12 @@ class Target:
                 return "list"
             if isinstance(value, ast.SetComp):
                 return "set"
-            if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-                if value.func.id in {"list", "tuple", "set"} and not value.keywords:
+            if isinstance(value, ast.Call):
+                if isinstance(value.func, ast.Name) and value.func.id in {"list", "tuple", "set"} and not value.keywords:
                     return value.func.id
-                callee = self._find_fn(value.func.id, fn)
+                callee = self._function_behind(value.func, fn)
+                if callee is not None and max(_return_widths(callee), default=1) > 1:
+                    return "tuple"
                 if callee is not None and callee in seen:
                     return "skip"
                 if callee is not None:
@@ -3002,7 +3031,7 @@ class Target:
             if widths and len(set(widths)) != 1:
                 self._error(fn, "return the same number of values from every return")
             count = widths[0] if widths else 1
-            if proc.returns == "boolean" and count != 1:
+            if proc.returns == "boolean" and (count != 1 or any(isinstance(node, (ast.List, ast.Tuple)) for node in _single_return_exprs(fn) or [])):
                 self._error(fn, "a boolean function returns one condition")
             proc.return_count = count
         self.procedures[key] = proc
@@ -4207,6 +4236,15 @@ class Target:
             self._error(stmt, "return belongs in a @kitty.number or @kitty.boolean function")
         if stmt.value is None:
             self._error(stmt, "return a value")
+        if proc.yields in {"list", "dict"} and isinstance(stmt.value, ast.IfExp):
+            return self._compile_stmts(self._each_choice(stmt.value, lambda part: self._mark(_Keep(value=part), stmt), stmt))
+        written = isinstance(stmt.value, (ast.List, ast.Tuple, ast.Set)) or _repeated_list(stmt.value) is not None
+        if proc.yields == "list" and (written or getattr(getattr(stmt.value, "func", None), "attr", None) == "split"):
+            result = proc.result_list
+            result.unique, kept = isinstance(stmt.value, ast.Set), result.unique
+            items = self._write_items(result, stmt.value, stmt)
+            result.unique = kept
+            return [*self._materialize_reuse(result, stmt), *items]
         values = self._return_values(stmt)
         if proc.yields in {"list", "dict"}:
             if proc.yields == "list":
@@ -4248,7 +4286,7 @@ class Target:
         return heads
 
     def _return_values(self, stmt):
-        if isinstance(stmt.value, (ast.Tuple, ast.List)):
+        if _several(stmt.value):
             values = []
             for elt in stmt.value.elts:
                 if isinstance(elt, ast.Starred):
@@ -4556,6 +4594,12 @@ class Target:
 
     def _make_while(self, test, body, source):
         return self._mark(ast.While(test=test, body=body, orelse=[]), source)
+
+    def _each_choice(self, value, use, source):
+        """x if test else y holds two lists. An if statement runs use() on the right one."""
+        if not isinstance(value, ast.IfExp):
+            return [use(value)]
+        return [self._make_if(value.test, *(self._each_choice(part, use, source) for part in (value.body, value.orelse)), source)]
 
     def _make_if(self, test, body, orelse, source):
         return self._mark(ast.If(test=test, body=body, orelse=orelse), source)
@@ -4942,6 +4986,8 @@ class Target:
                 return self._store_list(py_name, self._hoist_proc_value(proc, stmt.value), stmt)
             if isinstance(proc, Proc) and proc.yields == "dict":
                 return self._store_dict(py_name, self._hoist_proc_value(proc, stmt.value), stmt)
+            if isinstance(proc, Proc) and proc.returns and proc.return_count > 1:
+                return self._assign_sequence(py_name, stmt.value, stmt, "tuple")
         if isinstance(stmt.value, ast.Name):
             source = self._lookup(stmt.value.id)
             if isinstance(source, Lst):
@@ -6832,14 +6878,8 @@ class Target:
 
     def _bindings(self, stmts, owner):
         """What each name set in these statements holds, and the names marked global and nonlocal."""
-        list_names = {}
-        for existing_name, existing in self.symbols.items():
-            if isinstance(existing, Map):
-                list_names[existing_name] = "dict"
-            elif isinstance(existing, Lst):
-                list_names[existing_name] = "list"
         payload = self._call_payload(owner, set()) if isinstance(owner, ast.FunctionDef) else None
-        return _scan_bindings(stmts, list_names, payload)
+        return _scan_bindings(stmts, self._list_names(), payload)
 
     def _prepare_locals(self, stmts, qual, params, owner):
         assigned, explicit, nonlocals = self._bindings(stmts, owner)
@@ -7295,7 +7335,7 @@ class Target:
             # A name of its own. A finally that calls this function again would replace the list that it gives back.
             kept = f"kept {self.current_proc.name}"
             if getattr(stmt.value, "id", None) != kept:
-                pieces.append(self._assign_name(kept, stmt.value, stmt))
+                pieces.extend(self._each_choice(stmt.value, lambda part: self._assign_name(kept, part, stmt), stmt))
                 around.leave = self._mark(ast.Return(value=self._name(kept, stmt)), stmt)
         elif isinstance(stmt, ast.Return) and not hasattr(stmt, "kitty_kept"):
             pieces.append(self._mark(_Keep(value=stmt.value), stmt))
@@ -7799,9 +7839,9 @@ class Target:
             self._store_value(plain, Value("var", source.ident), node),
         ])
 
-    def _assign_sequence(self, name, value, stmt):
+    def _assign_sequence(self, name, value, stmt, kind=None):
         symbol = self._lookup(name)
-        kind = _expr_sequence_kind(value)
+        kind = kind or _expr_sequence_kind(value)
         if kind == "slice":
             kind = "list"
         if symbol is None:

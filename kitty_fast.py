@@ -891,7 +891,10 @@ class Optimizer:
     def _collection(self, name, seen=()):
         """The function may hand back a list, a dictionary, or several values."""
         info = self.functions[name]
-        for value in self._returns(name):
+        values = list(self._returns(name))
+        for value in values:
+            if isinstance(value, ast.IfExp):
+                values.extend([value.body, value.orelse])
             if isinstance(value, (ast.Tuple, ast.List, ast.Dict, ast.Set, *_COMPS)):
                 return True
             if isinstance(value, ast.Subscript) and isinstance(value.slice, ast.Slice):

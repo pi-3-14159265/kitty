@@ -117,6 +117,8 @@ kitty.say(b[0])
 
 `a` and `b` are two lists. `len(a)` is `2`, `a[1]` is `2`, `len(b)` is `1`, and `b[0]` is `1`.
 
+A list written after `return`, as in `return [n, n + 1]`, is a new list for each call too.
+
 A grid is a list too. `other = grid` points both names at that one grid, the same way `same = a` points both names at one list.
 
 ### Grids

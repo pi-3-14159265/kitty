@@ -96,6 +96,20 @@ kitty.say(right)
 
 `pair(3)` sets `left` to `3` and `right` to `4`.
 
+You can also keep all the answers in one name. `both = pair(3)` makes a tuple, so `both[0]` is `3`, and you cannot change it. To hand back a list, write the brackets.
+
+```python
+def spot(n):
+    return [n, n + 1]
+
+place = spot(3)
+place.append(9)
+kitty.say(place[0])
+kitty.say(len(place))
+```
+
+`place[0]` is `3` and `len(place)` is `3`. The lists in one function can have different lengths. If one `return` gives a list, every `return` must give a list. See [Lists](lists.md).
+
 ### Calling itself
 
 A function can call itself. Each call keeps its own inputs and its own number and text variables, so the inner call does not erase the outer one. A `--lean` build allows this only when you also pass `--recursion`. That block keeps a private copy of its variables. See [Lean builds](lean.md).
